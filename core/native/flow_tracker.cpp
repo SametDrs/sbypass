@@ -91,14 +91,17 @@ void FlowTracker::stop_pending_worker() {
 
 FlowClassification FlowTracker::resolve_pid_classification(
     uint32_t pid,
-    uint64_t& out_creation_time) const {
+    uint64_t& out_creation_time,
+    Profile& out_profile) const {
     out_creation_time = 0;
+    out_profile = Profile::Discord;
     if (pid <= 4 || pid == GetCurrentProcessId()) {
         return FlowClassification::NonDiscord;
     }
     auto identity = process_tracker_.classify_pid(pid);
     if (identity.has_value()) {
         out_creation_time = identity->creation_time_100ns;
+        out_profile = identity->profile;
         return FlowClassification::Discord;
     }
     return FlowClassification::NonDiscord;
@@ -110,6 +113,7 @@ void FlowTracker::upsert_flow_locked(
     uint64_t creation_time,
     uint64_t endpoint_id,
     FlowClassification classification,
+    Profile profile,
     FlowSource source,
     TimePoint now) {
     auto it = flows_.find(key);
@@ -120,12 +124,13 @@ void FlowTracker::upsert_flow_locked(
         rec.process_creation_time = creation_time;
         rec.endpoint_id = endpoint_id;
         rec.classification = classification;
+        rec.profile = profile;
         rec.source = source;
         rec.first_seen = now;
         rec.last_seen = now;
         flows_.emplace(key, rec);
     } else {
-        // Protect verified Discord flows from spurious kernel (System PID <= 4) or
+        // Protect verified target flows from spurious kernel (System PID <= 4) or
         // self-injection (engine PID after WinDivertSend segment injection) overwrites.
         if (it->second.classification == FlowClassification::Discord &&
             classification != FlowClassification::Discord) {
@@ -147,6 +152,7 @@ void FlowTracker::upsert_flow_locked(
             it->second.endpoint_id = endpoint_id;
         }
         it->second.classification = classification;
+        it->second.profile = profile;
         it->second.source = source;
         it->second.last_seen = now;
         it->second.closing = false;
@@ -160,7 +166,8 @@ void FlowTracker::on_socket_connect_or_accept(
     socket_events_total_.fetch_add(1, std::memory_order_relaxed);
 
     uint64_t creation_time = 0;
-    const FlowClassification cls = resolve_pid_classification(pid, creation_time);
+    Profile profile = Profile::Discord;
+    const FlowClassification cls = resolve_pid_classification(pid, creation_time, profile);
     const TimePoint now = SteadyClock::now();
 
     {
@@ -168,13 +175,13 @@ void FlowTracker::on_socket_connect_or_accept(
         if (!key.local_addr.is_wildcard() && !key.remote_addr.is_wildcard() &&
             key.local_port != 0 && key.remote_port != 0) {
             upsert_flow_locked(
-                key, pid, creation_time, endpoint_id, cls, FlowSource::SocketLayer, now);
+                key, pid, creation_time, endpoint_id, cls, profile, FlowSource::SocketLayer, now);
         } else if (key.local_port != 0 && !key.remote_addr.is_wildcard() && key.remote_port != 0) {
             // Wildcard local IP during early connect(): record partial entry so first
             // packet with concrete local IP promotes it into exact `flows_`.
             PartialConnectKey pk{key.remote_addr, key.local_port, key.remote_port, key.protocol};
             partial_connects_[pk] = PartialConnectEntry{
-                pid, creation_time, endpoint_id, cls, now};
+                pid, creation_time, endpoint_id, cls, profile, now};
         }
     }
 
@@ -194,7 +201,8 @@ void FlowTracker::on_socket_bind(
     }
 
     uint64_t creation_time = 0;
-    const FlowClassification cls = resolve_pid_classification(pid, creation_time);
+    Profile profile = Profile::Discord;
+    const FlowClassification cls = resolve_pid_classification(pid, creation_time, profile);
 
     {
         std::unique_lock lock(flow_mutex_);
@@ -205,10 +213,12 @@ void FlowTracker::on_socket_bind(
         });
         if (existing != owners.end()) {
             existing->classification = cls;
+            existing->profile = profile;
             existing->process_creation_time = creation_time;
             existing->endpoint_id = endpoint_id;
         } else {
-            owners.push_back(UdpPortOwner{pid, creation_time, endpoint_id, local_addr, cls});
+            owners.push_back(
+                UdpPortOwner{pid, creation_time, endpoint_id, local_addr, cls, profile});
         }
     }
 
@@ -257,12 +267,14 @@ void FlowTracker::on_flow_established(
     flow_events_total_.fetch_add(1, std::memory_order_relaxed);
 
     uint64_t creation_time = 0;
-    const FlowClassification cls = resolve_pid_classification(pid, creation_time);
+    Profile profile = Profile::Discord;
+    const FlowClassification cls = resolve_pid_classification(pid, creation_time, profile);
     const TimePoint now = SteadyClock::now();
 
     {
         std::unique_lock lock(flow_mutex_);
-        upsert_flow_locked(key, pid, creation_time, endpoint_id, cls, FlowSource::FlowLayer, now);
+        upsert_flow_locked(
+            key, pid, creation_time, endpoint_id, cls, profile, FlowSource::FlowLayer, now);
 
         PartialConnectKey pk{key.remote_addr, key.local_port, key.remote_port, key.protocol};
         partial_connects_.erase(pk);
@@ -353,6 +365,7 @@ FlowClassification FlowTracker::classify_and_account_packet(
                     entry.process_creation_time,
                     entry.endpoint_id,
                     entry.classification,
+                    entry.profile,
                     FlowSource::SocketLayer,
                     now);
                 it = flows_.find(key);
@@ -384,6 +397,7 @@ FlowClassification FlowTracker::classify_and_account_packet(
                     sole_discord->process_creation_time,
                     sole_discord->endpoint_id,
                     FlowClassification::Discord,
+                    sole_discord->profile,
                     FlowSource::UdpPortBinding,
                     now);
                 it = flows_.find(key);
@@ -602,6 +616,15 @@ std::optional<uint32_t> FlowTracker::discord_tls_pid(const FlowKey& key) const {
     return it->second.pid;
 }
 
+std::optional<Profile> FlowTracker::flow_profile(const FlowKey& key) const {
+    std::shared_lock lock(flow_mutex_);
+    const auto it = flows_.find(key);
+    if (it == flows_.end() || it->second.classification != FlowClassification::Discord) {
+        return std::nullopt;
+    }
+    return it->second.profile;
+}
+
 void FlowTracker::record_discord_tls_hello(const FlowKey& key) {
     std::unique_lock lock(flow_mutex_);
     auto it = flows_.find(key);
@@ -629,8 +652,9 @@ void FlowTracker::seed_existing_connections() {
                         continue;
                     }
                     uint64_t ctime = 0;
+                    Profile profile = Profile::Discord;
                     const FlowClassification cls =
-                        resolve_pid_classification(row.dwOwningPid, ctime);
+                        resolve_pid_classification(row.dwOwningPid, ctime, profile);
 
                     FlowKey key{};
                     key.local_addr = IpAddress128::from_ipv4_host(
@@ -645,7 +669,7 @@ void FlowTracker::seed_existing_connections() {
 
                     std::unique_lock lock(flow_mutex_);
                     upsert_flow_locked(
-                        key, row.dwOwningPid, ctime, 0, cls, FlowSource::IpHelperSeed, now);
+                        key, row.dwOwningPid, ctime, 0, cls, profile, FlowSource::IpHelperSeed, now);
                 }
                 break;
             }
@@ -671,8 +695,9 @@ void FlowTracker::seed_existing_connections() {
                         continue;
                     }
                     uint64_t ctime = 0;
+                    Profile profile = Profile::Discord;
                     const FlowClassification cls =
-                        resolve_pid_classification(row.dwOwningPid, ctime);
+                        resolve_pid_classification(row.dwOwningPid, ctime, profile);
 
                     UINT local_w[4]{};
                     UINT remote_w[4]{};
@@ -692,7 +717,7 @@ void FlowTracker::seed_existing_connections() {
 
                     std::unique_lock lock(flow_mutex_);
                     upsert_flow_locked(
-                        key, row.dwOwningPid, ctime, 0, cls, FlowSource::IpHelperSeed, now);
+                        key, row.dwOwningPid, ctime, 0, cls, profile, FlowSource::IpHelperSeed, now);
                 }
                 break;
             }

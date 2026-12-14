@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sdpi/target_profiles.hpp"
+
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -18,7 +20,7 @@ enum class Protocol : uint8_t {
 
 enum class FlowClassification : uint8_t {
     Unknown = 0,
-    Discord = 1,
+    Discord = 1, // Targeted by an enabled profile (name kept for compatibility)
     NonDiscord = 2,
 };
 
@@ -153,6 +155,7 @@ struct ProcessIdentity {
     std::wstring signer_name{};
     bool signature_valid{false};
     ProcessRole role{ProcessRole::Unknown};
+    Profile profile{Profile::Discord};
 };
 
 struct FlowRecord {
@@ -161,6 +164,7 @@ struct FlowRecord {
     uint64_t process_creation_time{0};
     uint64_t endpoint_id{0};
     FlowClassification classification{FlowClassification::Unknown};
+    Profile profile{Profile::Discord};
     FlowSource source{FlowSource::Unknown};
     TimePoint first_seen{};
     TimePoint last_seen{};

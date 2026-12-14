@@ -274,7 +274,8 @@ DpiDecision DpiEngine::process_discord_outbound_packet(
     const uint8_t* packet_bytes,
     uint32_t packet_len,
     uint8_t protocol,
-    uint16_t remote_port) const {
+    uint16_t remote_port,
+    Profile profile) const {
     DpiDecision decision{};
     if (packet_bytes == nullptr || packet_len < 20) {
         return decision;
@@ -283,10 +284,11 @@ DpiDecision DpiEngine::process_discord_outbound_packet(
     const DpiEngineConfig cfg = config();
 
     // 1. UDP handling: NEVER touch voice/video RTP/DTLS payloads.
-    // Only apply Discord-scoped QUIC policy on outbound UDP destination port 443.
+    // Apply QUIC fallback policy on outbound UDP destination port 443 for targeted profiles.
     if (protocol == static_cast<uint8_t>(Protocol::Udp)) {
         if (remote_port == 443 &&
-            cfg.udp.quic_strategy == QuicStrategy::DropDiscordQuic443) {
+            cfg.udp.quic_strategy == QuicStrategy::DropDiscordQuic443 &&
+            profile_drops_quic(profile)) {
             decision.action = DpiAction::DropPacket;
         }
         return decision;

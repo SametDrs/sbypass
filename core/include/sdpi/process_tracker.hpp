@@ -1,16 +1,42 @@
 ﻿#pragma once
 
 #include "sdpi/signature_verifier.hpp"
+#include "sdpi/target_profiles.hpp"
 #include "sdpi/types.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace discorddpi {
+
+class EngineLog;
+
+enum class TargetReason : uint8_t {
+    Matched,
+    NoProfileName,
+    OutsideDiscordRoots,
+    SignerMismatch,
+    InvalidSignature,
+};
+
+struct TargetDecision {
+    std::optional<Profile> profile;
+    TargetReason reason;
+};
+
+[[nodiscard]] TargetDecision decide_target(
+    std::wstring_view normalized_path,
+    std::wstring_view signer_subject,
+    bool signature_valid,
+    ProfileSet enabled,
+    const std::vector<std::wstring>& discord_roots) noexcept;
 
 struct ProcessTrackerConfig {
     std::vector<std::wstring> install_roots{
@@ -18,14 +44,15 @@ struct ProcessTrackerConfig {
         L"%LOCALAPPDATA%\\DiscordPTB",
         L"%LOCALAPPDATA%\\DiscordCanary",
     };
-    std::wstring required_signer{L"Discord Inc."};
+    std::wstring required_signer{};
     bool verify_signature{true};
     bool discover_all_user_profiles{true};
+    ProfileSet enabled_profiles{profile_bit(Profile::Discord)};
 };
 
 class ProcessTracker {
 public:
-    explicit ProcessTracker(ProcessTrackerConfig config = {});
+    explicit ProcessTracker(ProcessTrackerConfig config = {}, EngineLog* log = nullptr);
     ~ProcessTracker();
 
     ProcessTracker(const ProcessTracker&) = delete;
@@ -74,19 +101,28 @@ private:
         TimePoint verified_at{};
     };
 
-    [[nodiscard]] bool matches_discord_binary_unlocked(
+    [[nodiscard]] std::optional<Profile> matches_discord_binary_unlocked(
         const std::wstring& exe_path,
         SignatureResult& out_sig) const;
+
+    void log_signer_mismatch_once(
+        const std::wstring& normalized_path,
+        const std::wstring& exe_path,
+        const std::wstring& signer_subject) const;
 
     static void close_handle_safe(void*& h) noexcept;
 
     ProcessTrackerConfig config_;
+    EngineLog* log_{nullptr};
     SignatureVerifier verifier_;
     std::vector<std::wstring> normalized_roots_;
 
     mutable std::shared_mutex mutex_;
     std::unordered_map<uint32_t, TrackedProcess> discord_procs_;
     std::unordered_map<uint32_t, NegativeEntry> non_discord_cache_;
+
+    mutable std::mutex mismatch_log_mutex_;
+    mutable std::unordered_set<std::wstring> logged_signer_mismatches_;
 };
 
 } // namespace discorddpi

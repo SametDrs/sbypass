@@ -11,6 +11,7 @@
 #include "sdpi/ipc_server.hpp"
 #include "sdpi/process_tracker.hpp"
 #include "sdpi/safety_manager.hpp"
+#include "sdpi/target_profiles.hpp"
 #include "sdpi/windivert_manager.hpp"
 
 #include <atomic>
@@ -99,6 +100,7 @@ void print_usage() {
         << "        --fake-ttl <1..32>                   --fake ttl icin TTL/hop limit (varsayilan: 4)\n"
         << "        --discord-quic <disable|observe>     Discord UDP 443 QUIC politikasi (varsayilan: disable)\n"
         << "        --reset-discord-on-stop              Durduruldugunda acik Discord baglantilarini sifirla\n"
+        << "        --profiles <csv>                Hedef profiller: discord,roblox,browsers (varsayilan: discord)\n"
         << "        --no-ipv6                            IPv6 kapsamini kapat\n"
         << "        --no-dns-fix                         Discord alan adlari icin DNS duzeltmesini kapat\n";
 }
@@ -131,8 +133,10 @@ void print_processes_and_flows(
     }
 }
 
-int run_check_processes() {
-    discorddpi::ProcessTracker pt;
+int run_check_processes(discorddpi::ProfileSet enabled_profiles) {
+    discorddpi::ProcessTrackerConfig pt_cfg{};
+    pt_cfg.enabled_profiles = enabled_profiles;
+    discorddpi::ProcessTracker pt(std::move(pt_cfg));
     pt.prewarm_signatures();
     pt.scan_and_reap();
 
@@ -180,6 +184,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
     bool enable_ipc = false;
     bool quiet_console = false;
     bool cli_reset_discord_on_stop = false;
+    discorddpi::ProfileSet enabled_profiles = discorddpi::profile_bit(discorddpi::Profile::Discord);
     std::string pipe_token = "sbypass.Engine";
     std::wstring client_sid;
 
@@ -249,6 +254,18 @@ int wmain(int argc, wchar_t* wide_argv[]) {
                 return 2;
             }
             client_sid = utf8_to_wide(argv[++i]);
+        } else if (arg == "--profiles") {
+            if (i + 1 >= argc) {
+                std::cerr << "HATA: --profiles deger bekliyor (discord,roblox,browsers).\n";
+                return 2;
+            }
+            const std::string_view p_csv(argv[++i]);
+            const auto parsed_profiles = discorddpi::parse_profiles(p_csv);
+            if (!parsed_profiles.has_value()) {
+                std::cerr << "HATA: Gecersiz --profiles: " << p_csv << "\n";
+                return 2;
+            }
+            enabled_profiles = *parsed_profiles;
         } else if (arg == "--no-ipv6") {
             enable_ipv6 = false;
         } else if (arg == "--no-dns-fix") {
@@ -346,7 +363,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
     }
 
     if (cmd == CliCommand::CheckProcesses) {
-        return run_check_processes();
+        return run_check_processes(enabled_profiles);
     }
 
     if (!duration_specified) {
@@ -379,6 +396,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
         cfg.mode = discorddpi::NetworkMode::ObserveSniff;
     }
     cfg.enable_ipv6 = enable_ipv6;
+    cfg.process_config.enabled_profiles = enabled_profiles;
     cfg.dns_fix = dns_fix;
     cfg.dpi_config = dpi_cfg;
     cfg.log_path = log_path;

@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include "sdpi/engine_log.hpp"
 #include "sdpi/process_tracker.hpp"
 
 #include <algorithm>
@@ -54,21 +55,50 @@ std::wstring normalize_file_path(const std::wstring& raw_path) {
     return norm;
 }
 
-bool is_allowed_discord_exe_name(const std::wstring& normalized_full_path) {
-    const auto pos = normalized_full_path.find_last_of(L'\\');
-    const std::wstring filename =
-        (pos == std::wstring::npos) ? normalized_full_path : normalized_full_path.substr(pos + 1);
+std::string wide_to_utf8(std::wstring_view w) {
+    if (w.empty()) {
+        return {};
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
 
-    return filename == L"discord.exe" ||
-           filename == L"discordptb.exe" ||
-           filename == L"discordcanary.exe" ||
-           filename == L"update.exe" ||
-           filename == L"updater_launcher.exe" ||
-           filename == L"discordsystemhelper.exe" ||
-           filename == L"discordhookhelper.exe" ||
-           filename == L"discordhookhelper64.exe" ||
-           filename == L"audio_effects_helper.exe" ||
-           filename == L"gpu_encoder_helper.exe";
+std::wstring_view extract_file_name(std::wstring_view path) noexcept {
+    const std::size_t pos = path.find_last_of(L"\\/");
+    return (pos == std::wstring_view::npos) ? path : path.substr(pos + 1);
+}
+
+bool is_normalized_path_under_roots(
+    std::wstring_view normalized_path,
+    const std::vector<std::wstring>& discord_roots) noexcept {
+    if (normalized_path.empty()) {
+        return false;
+    }
+    for (const auto& root : discord_roots) {
+        if (root.empty()) {
+            continue;
+        }
+        if (root.back() == L'\\') {
+            if (normalized_path.size() > root.size() &&
+                normalized_path.compare(0, root.size(), root) == 0) {
+                return true;
+            }
+        } else {
+            if (normalized_path.size() > root.size() + 1 &&
+                normalized_path.compare(0, root.size(), root) == 0 &&
+                normalized_path[root.size()] == L'\\') {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::wstring query_process_command_line_lower(HANDLE proc) {
@@ -197,6 +227,33 @@ void add_unique_root(std::vector<std::wstring>& roots, const std::wstring& candi
 
 } // namespace
 
+TargetDecision decide_target(
+    std::wstring_view normalized_path,
+    std::wstring_view signer_subject,
+    bool signature_valid,
+    ProfileSet enabled,
+    const std::vector<std::wstring>& discord_roots) noexcept {
+    if (normalized_path.empty()) {
+        return TargetDecision{std::nullopt, TargetReason::NoProfileName};
+    }
+    const std::wstring_view file_name = extract_file_name(normalized_path);
+    const auto profile = profile_for_exe_name(file_name, enabled);
+    if (!profile.has_value()) {
+        return TargetDecision{std::nullopt, TargetReason::NoProfileName};
+    }
+    if (*profile == Profile::Discord &&
+        !is_normalized_path_under_roots(normalized_path, discord_roots)) {
+        return TargetDecision{std::nullopt, TargetReason::OutsideDiscordRoots};
+    }
+    if (!signature_valid) {
+        return TargetDecision{std::nullopt, TargetReason::InvalidSignature};
+    }
+    if (!signer_allowed_for_exe(*profile, file_name, signer_subject)) {
+        return TargetDecision{std::nullopt, TargetReason::SignerMismatch};
+    }
+    return TargetDecision{*profile, TargetReason::Matched};
+}
+
 std::wstring ProcessTracker::normalize_directory_root(const std::wstring& raw_root) {
     const std::wstring expanded = expand_env_vars(raw_root);
     std::wstring norm = normalize_file_path(expanded);
@@ -214,21 +271,20 @@ bool ProcessTracker::is_path_under_roots(
     const std::wstring& exe_path,
     const std::vector<std::wstring>& normalized_roots) {
     const std::wstring norm_exe = normalize_file_path(exe_path);
-    if (norm_exe.empty() || !is_allowed_discord_exe_name(norm_exe)) {
+    if (norm_exe.empty()) {
         return false;
     }
-    for (const auto& root : normalized_roots) {
-        if (!root.empty() && norm_exe.size() > root.size() &&
-            norm_exe.compare(0, root.size(), root) == 0) {
-            return true;
-        }
+    const std::wstring_view file_name = extract_file_name(norm_exe);
+    if (!profile_for_exe_name(file_name, profile_bit(Profile::Discord)).has_value()) {
+        return false;
     }
-    return false;
+    return is_normalized_path_under_roots(norm_exe, normalized_roots);
 }
 
-ProcessTracker::ProcessTracker(ProcessTrackerConfig config)
+ProcessTracker::ProcessTracker(ProcessTrackerConfig config, EngineLog* log)
     : config_(std::move(config)),
-      verifier_(config_.required_signer) {
+      log_(log),
+      verifier_(L"") {
     for (const auto& r : config_.install_roots) {
         add_unique_root(normalized_roots_, r);
     }
@@ -268,22 +324,66 @@ void ProcessTracker::close_handle_safe(void*& h) noexcept {
     }
 }
 
-bool ProcessTracker::matches_discord_binary_unlocked(
+void ProcessTracker::log_signer_mismatch_once(
+    const std::wstring& normalized_path,
+    const std::wstring& exe_path,
+    const std::wstring& signer_subject) const {
+    if (log_ == nullptr || !log_->enabled()) {
+        return;
+    }
+    bool first = false;
+    {
+        std::lock_guard lock(mismatch_log_mutex_);
+        if (logged_signer_mismatches_.size() < 1024) {
+            first = logged_signer_mismatches_.insert(normalized_path).second;
+        }
+    }
+    if (first) {
+        log_->write(
+            "profile-signer-mismatch path={} subject={}",
+            quote_log_field(wide_to_utf8(exe_path)),
+            quote_log_field(wide_to_utf8(signer_subject)));
+    }
+}
+
+std::optional<Profile> ProcessTracker::matches_discord_binary_unlocked(
     const std::wstring& exe_path,
     SignatureResult& out_sig) const {
-    if (!is_path_under_roots(exe_path, normalized_roots_)) {
-        return false;
+    const std::wstring norm_path = normalize_file_path(exe_path);
+    if (norm_path.empty()) {
+        return std::nullopt;
+    }
+    const std::wstring_view file_name = extract_file_name(norm_path);
+    const auto candidate_profile = profile_for_exe_name(file_name, config_.enabled_profiles);
+    if (!candidate_profile.has_value()) {
+        return std::nullopt;
+    }
+    if (*candidate_profile == Profile::Discord &&
+        !is_normalized_path_under_roots(norm_path, normalized_roots_)) {
+        return std::nullopt;
     }
     if (!config_.verify_signature) {
         out_sig = SignatureResult{true, true, L"(unverified)", 0};
-        return true;
+        return candidate_profile;
     }
+
     out_sig = verifier_.verify_file(exe_path);
-    return out_sig.signature_valid && out_sig.signer_matched;
+    const TargetDecision decision = decide_target(
+        norm_path,
+        out_sig.signer_subject,
+        out_sig.signature_valid,
+        config_.enabled_profiles,
+        normalized_roots_);
+    out_sig.signer_matched = (decision.reason == TargetReason::Matched);
+    if (decision.reason == TargetReason::SignerMismatch) {
+        log_signer_mismatch_once(norm_path, exe_path, out_sig.signer_subject);
+    }
+    return decision.profile;
 }
 
 void ProcessTracker::prewarm_signatures() {
-    if (!config_.verify_signature) {
+    if (!config_.verify_signature ||
+        (config_.enabled_profiles & profile_bit(Profile::Discord)) == 0) {
         return;
     }
     std::error_code ec;
@@ -443,9 +543,10 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
         }
     }
 
-    // 4. Verify path boundary + Authenticode signature.
+    // 4. Verify profile name + path boundary (for Discord) + Authenticode signature.
     SignatureResult sig{};
-    if (!matches_discord_binary_unlocked(exe_path, sig)) {
+    const auto matched_profile = matches_discord_binary_unlocked(exe_path, sig);
+    if (!matched_profile.has_value()) {
         CloseHandle(h);
         std::unique_lock lock(mutex_);
         if (non_discord_cache_.size() >= 2048) {
@@ -455,7 +556,7 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
         return std::nullopt;
     }
 
-    // 5. Verified genuine Discord process!
+    // 5. Verified target process!
     const std::wstring lower_cmdline = query_process_command_line_lower(h);
 
     ProcessIdentity identity{};
@@ -464,6 +565,7 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
     identity.exe_path = std::move(exe_path);
     identity.signer_name = std::move(sig.signer_subject);
     identity.signature_valid = sig.signature_valid;
+    identity.profile = *matched_profile;
     identity.role = infer_role_from_path_and_cmdline(
         normalize_file_path(identity.exe_path), lower_cmdline, false);
 

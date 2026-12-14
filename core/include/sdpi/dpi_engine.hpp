@@ -53,13 +53,14 @@ public:
     [[nodiscard]] DpiEngineConfig config() const;
 
     // Processes an OUTBOUND packet that has ALREADY been verified by FlowTracker
-    // as belonging to a genuine Discord process.
+    // as belonging to a targeted process.
     // Never modifies UDP media packets; never produces invalid checksums.
     [[nodiscard]] DpiDecision process_discord_outbound_packet(
         const uint8_t* packet_bytes,
         uint32_t packet_len,
         uint8_t protocol,
-        uint16_t remote_port) const;
+        uint16_t remote_port,
+        Profile profile = Profile::Discord) const;
 
     // Pure TCP segment splitter exposed for deterministic unit testing.
     [[nodiscard]] static bool split_tcp_packet(

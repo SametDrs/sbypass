@@ -66,7 +66,7 @@ bool decrement_hop_limit(uint8_t* packet, uint32_t packet_len) noexcept {
 WinDivertManager::WinDivertManager(EngineConfig config)
     : config_(std::move(config)),
       log_(config_.log_path),
-      process_tracker_(config_.process_config),
+      process_tracker_(config_.process_config, &log_),
       flow_tracker_(process_tracker_, config_.flow_config),
       socket_monitor_(flow_tracker_, config_.enable_ipv6),
       dpi_engine_(config_.dpi_config),
@@ -385,6 +385,12 @@ void WinDivertManager::handle_verified_discord_packet(
         return;
     }
 
+    const std::optional<Profile> flow_prof = flow_tracker_.flow_profile(flow_key);
+    if (!flow_prof.has_value()) {
+        reinject_unchanged(packet_bytes, packet_len, windivert_addr);
+        return;
+    }
+
     std::optional<uint32_t> tls_pid;
     if (flow_key.protocol == static_cast<uint8_t>(Protocol::Tcp)) {
         tls_pid = flow_tracker_.discord_tls_pid(flow_key);
@@ -395,7 +401,7 @@ void WinDivertManager::handle_verified_discord_packet(
     }
 
     const DpiDecision decision = dpi_engine_.process_discord_outbound_packet(
-        packet_bytes, packet_len, flow_key.protocol, flow_key.remote_port);
+        packet_bytes, packet_len, flow_key.protocol, flow_key.remote_port, *flow_prof);
 
     if (decision.detected_tls_client_hello) {
         tls_client_hellos_detected_.fetch_add(1, std::memory_order_relaxed);
@@ -624,6 +630,9 @@ uint32_t WinDivertManager::reset_discord_connections() {
     verified_by_pid.reserve(procs.size());
     for (const auto& p : procs) {
         if (p.pid <= 4 || p.pid == self_pid) {
+            continue;
+        }
+        if (p.profile != Profile::Discord) {
             continue;
         }
         if (config_.process_config.verify_signature && !p.signature_valid) {

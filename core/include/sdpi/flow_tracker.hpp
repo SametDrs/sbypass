@@ -101,6 +101,7 @@ public:
 
     // Per-flow TLS handshake stage tracking so mid-stream bulk transfers are untouched.
     [[nodiscard]] std::optional<uint32_t> discord_tls_pid(const FlowKey& key) const;
+    [[nodiscard]] std::optional<Profile> flow_profile(const FlowKey& key) const;
     void record_discord_tls_hello(const FlowKey& key);
 
     [[nodiscard]] std::vector<FlowRecord> active_discord_flows() const;
@@ -132,6 +133,7 @@ private:
         uint64_t process_creation_time{0};
         uint64_t endpoint_id{0};
         FlowClassification classification{FlowClassification::Unknown};
+        Profile profile{Profile::Discord};
         TimePoint created_at{};
     };
 
@@ -141,11 +143,13 @@ private:
         uint64_t endpoint_id{0};
         IpAddress128 local_addr{};
         FlowClassification classification{FlowClassification::Unknown};
+        Profile profile{Profile::Discord};
     };
 
     [[nodiscard]] FlowClassification resolve_pid_classification(
         uint32_t pid,
-        uint64_t& out_creation_time) const;
+        uint64_t& out_creation_time,
+        Profile& out_profile) const;
 
     void upsert_flow_locked(
         const FlowKey& key,
@@ -153,6 +157,7 @@ private:
         uint64_t creation_time,
         uint64_t endpoint_id,
         FlowClassification classification,
+        Profile profile,
         FlowSource source,
         TimePoint now);
 
