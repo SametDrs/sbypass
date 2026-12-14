@@ -1,15 +1,9 @@
 #include "sdpi/target_profiles.hpp"
+#include "test_support.hpp"
 
 #include <cstddef>
 #include <string>
 #include <string_view>
-
-namespace sbypass_test {
-void register_test(const char* name, void (*fn)());
-void check(bool ok, const char* expr, const char* file, int line);
-} // namespace sbypass_test
-
-#define CHECK(expr) ::sbypass_test::check(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
 
 namespace {
 
@@ -78,6 +72,10 @@ void test_signer_allowed() {
     CHECK(signer_allowed_for_exe(Profile::Browser, L"chrome.exe", L"google llc"));
     CHECK(!signer_allowed_for_exe(Profile::Browser, L"chrome.exe", L"Microsoft Corporation"));
     CHECK(signer_allowed_for_exe(Profile::Browser, L"msedge.exe", L"Microsoft Corporation"));
+    CHECK(signer_allowed_for_exe(Profile::Browser, L"firefox.exe", L"Mozilla Corporation"));
+    CHECK(signer_allowed_for_exe(Profile::Browser, L"brave.exe", L"Brave Software, Inc."));
+    CHECK(signer_allowed_for_exe(Profile::Browser, L"opera.exe", L"Opera Norway AS"));
+    CHECK(!signer_allowed_for_exe(Profile::Browser, L"firefox.exe", L"Google LLC"));
 }
 
 void test_domain_in_profiles() {
@@ -86,12 +84,46 @@ void test_domain_in_profiles() {
     CHECK(domain_in_profiles(wire("discord.com"), static_cast<ProfileSet>(0b001)));
     CHECK(!domain_in_profiles(wire("notroblox.com"), kAllProfiles));
 
-    CHECK(domain_in_profiles(wire("roblox.com"), static_cast<ProfileSet>(0b010)));
+    constexpr auto roblox = profile_bit(Profile::Roblox);
+    for (const auto domain : {"roblox.com", "rbxcdn.com", "rbx.com", "robloxlabs.com",
+                              "roblox.cn", "rbxtrk.com"}) {
+        CHECK(domain_in_profiles(wire(domain), roblox));
+    }
+    CHECK(domain_in_profiles(wire("RoBlOx.CoM"), roblox));
+    CHECK(domain_in_profiles(wire("a.b.c.roblox.com"), roblox));
+    CHECK(!domain_in_profiles(wire("roblox.com.example"), kAllProfiles));
+    CHECK(!domain_in_profiles(wire("roblox.com"), ProfileSet{0}));
+    CHECK(!domain_in_profiles(wire("discord.com"), ProfileSet{0}));
+    CHECK(!domain_in_profiles(wire("discord.com"), roblox));
     CHECK(domain_in_profiles(wire("tr.rbxcdn.com"), static_cast<ProfileSet>(0b010)));
     CHECK(domain_in_profiles(wire("gateway.discord.gg"), static_cast<ProfileSet>(0b001)));
     CHECK(!domain_in_profiles(wire("roblox.com"), static_cast<ProfileSet>(0b100)));
     CHECK(!domain_in_profiles(wire("example.com"), kAllProfiles));
     CHECK(!domain_in_profiles("", kAllProfiles));
+}
+
+void test_wire_name_limits() {
+    const std::string label(63, 'a');
+    CHECK(domain_in_profiles(wire(label + ".roblox.com"), kAllProfiles));
+    CHECK(!domain_in_profiles(wire(std::string(64, 'a') + ".roblox.com"), kAllProfiles));
+
+    // Three 64-byte wire labels and the 12-byte suffix leave 51 bytes for one label.
+    const auto prefix = label + "." + label + "." + label + ".";
+    const auto max_name = wire(prefix + std::string(50, 'b') + ".roblox.com");
+    const auto too_long = wire(prefix + std::string(51, 'b') + ".roblox.com");
+    CHECK(max_name.size() == 255);
+    CHECK(too_long.size() == 256);
+    CHECK(domain_in_profiles(max_name, kAllProfiles));
+    CHECK(!domain_in_profiles(too_long, kAllProfiles));
+}
+
+void test_malformed_wire_names() {
+    // Provide enough bytes that a matcher treating 0xC0 as a length could skip to a valid suffix.
+    CHECK(!domain_in_profiles(wire(std::string(0xC0, 'x') + ".roblox.com"), kAllProfiles));
+    CHECK(!domain_in_profiles("\x05" "abc", kAllProfiles));
+    auto missing_root = wire("roblox.com");
+    missing_root.pop_back();
+    CHECK(!domain_in_profiles(missing_root, kAllProfiles));
 }
 
 void test_profile_drops_quic() {
@@ -106,6 +138,8 @@ struct Registrar {
         sbypass_test::register_test("profile_for_exe_name", &test_profile_for_exe_name);
         sbypass_test::register_test("signer_allowed", &test_signer_allowed);
         sbypass_test::register_test("domain_in_profiles", &test_domain_in_profiles);
+        sbypass_test::register_test("wire_name_limits", &test_wire_name_limits);
+        sbypass_test::register_test("malformed_wire_names", &test_malformed_wire_names);
         sbypass_test::register_test("profile_drops_quic", &test_profile_drops_quic);
     }
 };

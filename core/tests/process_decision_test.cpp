@@ -1,16 +1,10 @@
 #include "sdpi/process_tracker.hpp"
 #include "sdpi/target_profiles.hpp"
+#include "test_support.hpp"
 
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace sbypass_test {
-void register_test(const char* name, void (*fn)());
-void check(bool ok, const char* expr, const char* file, int line);
-} // namespace sbypass_test
-
-#define CHECK(expr) ::sbypass_test::check(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
 
 namespace {
 

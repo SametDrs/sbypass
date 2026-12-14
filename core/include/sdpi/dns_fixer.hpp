@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sdpi/target_profiles.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -13,7 +15,7 @@ class DnsFixer {
 public:
     using SendPacket = std::function<bool(const uint8_t*, uint32_t, const void*)>;
 
-    DnsFixer(bool enabled, EngineLog& log);
+    DnsFixer(bool enabled, EngineLog& log, ProfileSet enabled_profiles);
     ~DnsFixer();
 
     void start(SendPacket send_packet);

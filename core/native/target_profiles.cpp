@@ -97,7 +97,7 @@ constexpr bool matches_domain(std::string_view wire, std::string_view domain) no
     // In wire format, the label length bytes replace dots, plus the first length and root.
     while (wire.size() > domain.size() + 2) {
         const auto len = static_cast<uint8_t>(wire.front());
-        if (len == 0 || static_cast<std::size_t>(1) + len >= wire.size()) {
+        if (len == 0 || len > 63 || static_cast<std::size_t>(1) + len >= wire.size()) {
             return false;
         }
         wire.remove_prefix(static_cast<std::size_t>(1) + len);
@@ -106,7 +106,7 @@ constexpr bool matches_domain(std::string_view wire, std::string_view domain) no
         const std::size_t dot = domain.find('.');
         const std::string_view label = domain.substr(0, dot);
         const auto len = static_cast<uint8_t>(wire.front());
-        if (len != label.size() ||
+        if (len > 63 || len != label.size() ||
             static_cast<std::size_t>(1) + len >= wire.size() ||
             !iequals_ascii(wire.substr(1, len), label)) {
             return false;
@@ -231,7 +231,7 @@ bool signer_allowed_for_exe(
 }
 
 bool domain_in_profiles(std::string_view wire_name, ProfileSet enabled) noexcept {
-    if (wire_name.size() <= 1 || enabled == 0) {
+    if (wire_name.size() <= 1 || wire_name.size() > 255 || enabled == 0) {
         return false;
     }
     if ((enabled & profile_bit(Profile::Discord)) != 0 &&

@@ -1,3 +1,5 @@
+#include "test_support.hpp"
+
 #include <iostream>
 #include <vector>
 
@@ -34,6 +36,10 @@ void check(bool ok, const char* expr, const char* file, int line) {
 int main() {
     int passed_cases = 0;
     const auto& tests = sbypass_test::registry();
+    if (tests.empty()) {
+        std::cerr << "No test cases registered\n";
+        return 1;
+    }
     for (const auto& test : tests) {
         const int before = sbypass_test::failure_count();
         test.fn();

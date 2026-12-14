@@ -61,10 +61,6 @@ constexpr uint16_t kTc = 0x0200;
 constexpr uint16_t kRd = 0x0100;
 constexpr uint16_t kRa = 0x0080;
 
-constexpr std::string_view kDiscordDomains[] = {
-    "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media",
-    "discordcdn.com", "discord.co", "discord.new", "discordstatus.com", "dis.gd",
-};
 constexpr std::string_view kResolvers[] = {"1.1.1.1", "1.0.0.1", "8.8.8.8"};
 
 constexpr uint16_t read_u16(const uint8_t* bytes) noexcept {
@@ -132,27 +128,6 @@ bool read_name(Bytes message, std::size_t& cursor, DnsName& name, bool compress)
             name.wire[name.size++] = static_cast<char>(
                 byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte);
         }
-    }
-    return false;
-}
-
-bool matches_domain(std::string_view wire, std::string_view domain) noexcept {
-    // In wire format, the label length bytes replace dots, plus the first length and root.
-    while (wire.size() > domain.size() + 2) {
-        wire.remove_prefix(1 + static_cast<uint8_t>(wire.front()));
-    }
-    while (wire.size() > 1) {
-        const std::size_t dot = domain.find('.');
-        const std::string_view label = domain.substr(0, dot);
-        const auto len = static_cast<uint8_t>(wire.front());
-        if (len != label.size() || wire.substr(1, len) != label) {
-            return false;
-        }
-        wire.remove_prefix(1 + len);
-        if (dot == std::string_view::npos) {
-            return wire.size() == 1;
-        }
-        domain.remove_prefix(dot + 1);
     }
     return false;
 }
@@ -646,7 +621,8 @@ bool send_response(EngineLog& log, Ipv6ScopeCache& scopes, const DnsFixer::SendP
 } // namespace
 
 struct DnsFixer::State {
-    State(bool initial_enabled, EngineLog& logger) : log(logger), enabled(initial_enabled) {}
+    State(bool initial_enabled, EngineLog& logger, ProfileSet profiles)
+        : log(logger), enabled(initial_enabled), enabled_profiles(profiles) {}
 
     [[nodiscard]] bool active() const noexcept {
         return !stopping.load(std::memory_order_acquire) && enabled.load(std::memory_order_acquire);
@@ -820,7 +796,7 @@ struct DnsFixer::State {
             const bool sent =
                 send_packet(item.packet.data(), static_cast<uint32_t>(item.packet.size()), &item.address);
             const DWORD send_error = sent ? ERROR_SUCCESS : GetLastError();
-            // Stay silent once the fix is disabled; only Discord queries are ever queued.
+            // Only queries matching an enabled profile reach the queue.
             if (enabled.load(std::memory_order_acquire)) {
                 if (sent) {
                     log_query(log, item.question, item.address, item.packet, item.udp_offset, action);
@@ -836,12 +812,13 @@ struct DnsFixer::State {
 
     EngineLog& log;
     std::atomic<bool> enabled;
+    const ProfileSet enabled_profiles;
     std::atomic<bool> stopping{true};
     std::atomic<uint64_t> queries_seen{0};
     std::atomic<uint64_t> queries_fixed{0};
     std::atomic<uint64_t> doh_failures{0};
     std::atomic<uint64_t> cache_hits{0};
-    std::atomic<uint64_t> non_discord_queries{0};
+    std::atomic<uint64_t> non_target_queries{0};
     Ipv6ScopeCache scopes;
 
     std::mutex queue_mutex;
@@ -852,7 +829,8 @@ struct DnsFixer::State {
     std::thread worker;
 };
 
-DnsFixer::DnsFixer(bool enabled, EngineLog& log) : state_(std::make_unique<State>(enabled, log)) {}
+DnsFixer::DnsFixer(bool enabled, EngineLog& log, ProfileSet enabled_profiles)
+    : state_(std::make_unique<State>(enabled, log, enabled_profiles)) {}
 
 DnsFixer::~DnsFixer() {
     stop();
@@ -876,12 +854,11 @@ void DnsFixer::stop() {
     }
     state_->cache.clear();
     if (was_running && state_->enabled.load(std::memory_order_acquire)) {
-        // Aggregates only: names of non-Discord queries are never logged.
-        state_->log.write("dns summary queries_seen={} queries_fixed={} non_discord_passthrough={} "
+        state_->log.write("dns summary queries_seen={} queries_fixed={} non_target_passthrough={} "
                           "doh_failures={} cache_hits={}",
                           state_->queries_seen.load(std::memory_order_relaxed),
                           state_->queries_fixed.load(std::memory_order_relaxed),
-                          state_->non_discord_queries.load(std::memory_order_relaxed),
+                          state_->non_target_queries.load(std::memory_order_relaxed),
                           state_->doh_failures.load(std::memory_order_relaxed),
                           state_->cache_hits.load(std::memory_order_relaxed));
     }
@@ -908,13 +885,12 @@ bool DnsFixer::try_handle(const uint8_t* packet, uint32_t packet_len,
     }
     const auto& address = *static_cast<const WINDIVERT_ADDRESS*>(windivert_addr);
     state_->queries_seen.fetch_add(1, std::memory_order_relaxed);
-    if (std::none_of(std::begin(kDiscordDomains), std::end(kDiscordDomains),
-                     [&](std::string_view domain) { return matches_domain(question.name.view(), domain); })) {
-        // Privacy: never log names of non-Discord queries, only count them.
-        state_->non_discord_queries.fetch_add(1, std::memory_order_relaxed);
+    if (!domain_in_profiles(question.name.view(), state_->enabled_profiles)) {
+        // Count unmatched queries before any path that logs a name.
+        state_->non_target_queries.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    // Discord-matched only. The caller reinjects the original on a false result.
+    // The caller reinjects the original on a false result.
     const auto passthrough = [&]() {
         if (state_->active()) {
             log_query(state_->log, question, address, original, *offset, "passthrough");
