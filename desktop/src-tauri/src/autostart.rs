@@ -7,7 +7,7 @@ use windows_sys::Win32::{
 };
 
 pub const HIDDEN: u32 = 0x08000000;
-const TASK: &str = "SDPI_AutoStart";
+const TASK: &str = "sbypass_AutoStart";
 
 pub fn system_dir() -> io::Result<PathBuf> {
     let mut buf = [0u16; 32768];
@@ -57,7 +57,7 @@ fn task_xml(sid: &str, exe: &str) -> String {
     let command = xml_escape(&format!("\"{exe}\""));
     format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>SDPI</Description></RegistrationInfo>
+  <RegistrationInfo><Description>sbypass</Description></RegistrationInfo>
   <Triggers>
     <LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger>
   </Triggers>

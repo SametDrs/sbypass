@@ -15,7 +15,7 @@
 namespace discorddpi {
 
 struct IpcStatusPayload {
-    std::string engine_version{"1.0.0"};
+    std::string engine_version{"0.1.0"};
     bool running{false};
     std::string mode{"active"};
     bool enable_ipv6{true};

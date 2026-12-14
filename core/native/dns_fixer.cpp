@@ -760,7 +760,7 @@ struct DnsFixer::State {
         }
 
         if (!session) {
-            session.reset(WinHttpOpen(L"SDPI DNS", WINHTTP_ACCESS_TYPE_NO_PROXY,
+            session.reset(WinHttpOpen(L"sbypass DNS", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
             if (!session) {
                 log.write("doh resolver=all stage=open winhttp_error={}", GetLastError());

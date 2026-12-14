@@ -4,9 +4,9 @@ use windows::{core::HSTRING, Data::Xml::Dom::XmlDocument, UI::Notifications::{To
 
 pub fn first_hide_notification() -> windows::core::Result<()> {
     let doc = XmlDocument::new()?;
-    doc.LoadXml(&HSTRING::from(r#"<toast duration="short"><visual><binding template="ToastGeneric"><text>SDPI</text><text>SDPI sistem tepsisinde çalışmaya devam ediyor.</text></binding></visual></toast>"#))?;
+    doc.LoadXml(&HSTRING::from(r#"<toast duration="short"><visual><binding template="ToastGeneric"><text>sbypass</text><text>sbypass sistem tepsisinde çalışmaya devam ediyor.</text></binding></visual></toast>"#))?;
     let notification = ToastNotification::CreateToastNotification(&doc)?;
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("com.sdpi.app"))?.Show(&notification)
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("com.sbypass.app"))?.Show(&notification)
 }
 
 pub fn show(app: &AppHandle) {
@@ -22,7 +22,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app,"toggle","Başlat",true,None::<&str>)?;
     let quit = MenuItem::with_id(app,"quit","Çıkış",true,None::<&str>)?;
     let menu = Menu::with_items(app,&[&show_item,&toggle,&quit])?;
-    let mut builder = TrayIconBuilder::with_id("sdpi").menu(&menu).show_menu_on_left_click(false).tooltip("SDPI · Kapalı");
+    let mut builder = TrayIconBuilder::with_id("sbypass").menu(&menu).show_menu_on_left_click(false).tooltip("sbypass · Kapalı");
     if let Some(icon) = app.default_window_icon() { builder = builder.icon(icon.clone()); }
     builder.on_tray_icon_event(|tray,event| {
         if matches!(event,TrayIconEvent::Click {button:MouseButton::Left,button_state:MouseButtonState::Up,..}) { show(tray.app_handle()); }
@@ -42,8 +42,8 @@ pub fn update(app: &AppHandle, phase: Phase) {
         Phase::Running => ("Koruma aktif","Durdur"), Phase::Stopping => ("Durduruluyor…","Durduruluyor…"),
         Phase::Error => ("Hata","Tekrar dene"),
     };
-    if let Some(tray) = app.tray_by_id("sdpi") {
-        let _ = tray.set_tooltip(Some(format!("SDPI · {label}")));
+    if let Some(tray) = app.tray_by_id("sbypass") {
+        let _ = tray.set_tooltip(Some(format!("sbypass · {label}")));
         if let Some(icon) = app.default_window_icon() {
             let mut pixels = icon.rgba().to_vec();
             let (w,h) = (icon.width(),icon.height());

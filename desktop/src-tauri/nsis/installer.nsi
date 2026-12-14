@@ -308,7 +308,7 @@ LangString choowHowToInstall 0 ""
 {{/each}}
 
 Function .onInit
-  ; SDPI: one-click installer, always passive (progress only, no wizard pages)
+  ; sbypass: one-click installer, always passive (progress only, no wizard pages)
   StrCpy $PassiveMode 1
 
   ${GetOptions} $CMDLINE "/NS" $NoShortcutMode
@@ -507,7 +507,7 @@ Var LaunchArgs
 Function .onInstSuccess
   ; Check for `/R` flag only in silent and passive installers because
   ; GUI installer has a toggle for the user to (re)start the app
-  ; SDPI: always launch the app after install (silent installs only with /R)
+  ; sbypass: always launch the app after install (silent installs only with /R)
   ${IfNot} ${Silent}
     Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
   ${Else}

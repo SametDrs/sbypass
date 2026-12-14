@@ -66,19 +66,19 @@ bool SafetyManager::acquire_single_instance(std::string& out_error) {
         return true;
     }
 
-    HANDLE m = CreateMutexW(nullptr, TRUE, L"Global\\SDPI.Engine.SingleInstance");
+    HANDLE m = CreateMutexW(nullptr, TRUE, L"Global\\sbypass.Engine.SingleInstance");
     DWORD err = GetLastError();
 
     if (m == nullptr && err == ERROR_ACCESS_DENIED) {
         // Either another elevated instance already created the Global mutex, or we
         // lack Global\ creation rights. Check if it already exists via OpenMutexW:
-        HANDLE existing = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\SDPI.Engine.SingleInstance");
+        HANDLE existing = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\sbypass.Engine.SingleInstance");
         if (existing != nullptr) {
             CloseHandle(existing);
-            out_error = "Baska bir SDPI motor ornegi zaten calisiyor.";
+            out_error = "Baska bir sbypass motor ornegi zaten calisiyor.";
             return false;
         }
-        m = CreateMutexW(nullptr, TRUE, L"Local\\SDPI.Engine.SingleInstance");
+        m = CreateMutexW(nullptr, TRUE, L"Local\\sbypass.Engine.SingleInstance");
         err = GetLastError();
     }
 
@@ -90,7 +90,7 @@ bool SafetyManager::acquire_single_instance(std::string& out_error) {
 
     if (err == ERROR_ALREADY_EXISTS) {
         CloseHandle(m);
-        out_error = "Baska bir SDPI motor ornegi zaten calisiyor.";
+        out_error = "Baska bir sbypass motor ornegi zaten calisiyor.";
         return false;
     }
 

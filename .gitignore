@@ -9,6 +9,8 @@ logs/*.log
 
 # C++ Build & CMake Intermediates
 core/build/
+sdpi-engine.exe
+sbypass-engine.exe
 *.obj
 *.ilk
 *.pdb

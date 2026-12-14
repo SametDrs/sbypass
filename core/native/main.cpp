@@ -75,19 +75,19 @@ bool parse_uint32_bounded(
 
 void print_usage() {
     std::cout
-        << "SDPI Native Engine v1.0.0 (Surec Bazli Trafik Motoru)\n"
+        << "sbypass Native Engine v0.1.0 (Surec Bazli Trafik Motoru)\n"
         << "Kullanim:\n"
-        << "  sdpi-engine.exe --check-processes\n"
+        << "  sbypass-engine.exe --check-processes\n"
         << "      Yonetici izni gerektirmeden Discord sureclerini ve imzalarini tarar.\n\n"
-        << "  sdpi-engine.exe --observe-sniff [--duration <0..3600>]\n"
+        << "  sbypass-engine.exe --observe-sniff [--duration <0..3600>]\n"
         << "      Pasif gozlem modu (SNIFF | RECV_ONLY). Hicbir paketi degistirmez.\n\n"
-        << "  sdpi-engine.exe --observe-divert [--duration <0..3600>]\n"
+        << "  sbypass-engine.exe --observe-divert [--duration <0..3600>]\n"
         << "      Dar aday filtresi + ertelenmis kuyruk testi (0 degisiklik).\n\n"
-        << "  sdpi-engine.exe --active [secenekler]\n"
+        << "  sbypass-engine.exe --active [secenekler]\n"
         << "      Yalnizca dogrulanmis Discord akislari icin aktif paket isleme motoru.\n"
         << "      Secenekler:\n"
         << "        --ipc                           Named Pipe IPC sunucusunu baslat (GUI modu)\n"
-        << "        --pipe-name <token>             Named Pipe belirteci (varsayilan: SDPI.Engine)\n"
+        << "        --pipe-name <token>             Named Pipe belirteci (varsayilan: sbypass.Engine)\n"
         << "        --client-sid <SID>              Named Pipe DACL istemci kullanici SID'i\n"
         << "        --gui-pid <pid>                 Ebeveyn GUI surec watchdog'u\n"
         << "        --quiet                         Periyodik konsol ciktisini kapat\n"
@@ -180,7 +180,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
     bool enable_ipc = false;
     bool quiet_console = false;
     bool cli_reset_discord_on_stop = false;
-    std::string pipe_token = "SDPI.Engine";
+    std::string pipe_token = "sbypass.Engine";
     std::wstring client_sid;
 
     discorddpi::DpiEngineConfig dpi_cfg{};
@@ -413,7 +413,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
         (cfg.mode == discorddpi::NetworkMode::ObserveDivert) ? "observe_divert" : "observe_sniff";
 
     if (!quiet_console) {
-        std::cout << "SDPI Motoru baslatiliyor (mod=" << mode_label
+        std::cout << "sbypass Motoru baslatiliyor (mod=" << mode_label
                   << ", sure=" << (duration_sec == 0 ? "surekli" : std::to_string(duration_sec) + " sn")
                   << ", split=" << discorddpi::to_string(dpi_cfg.tcp.split_mode)
                   << ", reverse=" << (dpi_cfg.tcp.reverse_order ? "evet" : "hayir")
@@ -440,7 +440,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
             std::move(icfg),
             [&]() -> discorddpi::IpcStatusPayload {
                 discorddpi::IpcStatusPayload p{};
-                p.engine_version = "1.0.0";
+                p.engine_version = "0.1.0";
                 p.running = engine.is_running();
                 p.mode = mode_label;
                 p.enable_ipv6 = enable_ipv6;

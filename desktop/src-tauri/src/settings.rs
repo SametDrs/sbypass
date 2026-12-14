@@ -167,7 +167,7 @@ pub struct Files { pub dir: PathBuf, pub settings: PathBuf, pub logs: PathBuf, r
 
 impl Files {
     pub fn new() -> io::Result<Self> {
-        let dir = known_folder(&FOLDERID_ProgramData)?.join("SDPI");
+        let dir = known_folder(&FOLDERID_ProgramData)?.join("sbypass");
         secure_dir(&dir)?;
         let logs = dir.join("logs");
         secure_dir(&logs)?;
@@ -190,7 +190,7 @@ impl Files {
 
     /// One-time, read-only import of the pre-2.0 per-user settings file.
     fn migrate(&self) -> Option<Value> {
-        let old_dir = known_folder(&FOLDERID_RoamingAppData).ok()?.join("SDPI");
+        let old_dir = known_folder(&FOLDERID_RoamingAppData).ok()?.join("sbypass");
         plain(&old_dir).ok()?;
         let raw: Value = serde_json::from_slice(&read_limited(&old_dir.join("settings.json")).ok()?).ok()?;
         raw.is_object().then(|| normalize(&raw))

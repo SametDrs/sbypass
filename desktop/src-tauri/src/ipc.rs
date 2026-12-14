@@ -11,7 +11,7 @@ pub struct Pipe {
 
 impl Pipe {
     pub fn new(pid: u32) -> Self {
-        Self { path: format!(r"\\.\pipe\SDPI.Engine.{}", std::process::id()), pid, connection: Mutex::new(None) }
+        Self { path: format!(r"\\.\pipe\sbypass.Engine.{}", std::process::id()), pid, connection: Mutex::new(None) }
     }
 
     fn open(&self) -> io::Result<NamedPipeClient> {

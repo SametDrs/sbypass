@@ -672,7 +672,7 @@ std::string IpcServer::handle_json_line(
 
     const std::string& cmd = cmd_it->second.str;
     if (cmd == "ping") {
-        return "{\"ok\":true,\"cmd\":\"ping\",\"engine_version\":\"1.0.0\",\"running\":true}";
+        return "{\"ok\":true,\"cmd\":\"ping\",\"engine_version\":\"0.1.0\",\"running\":true}";
     }
 
     if (cmd == "get_status") {

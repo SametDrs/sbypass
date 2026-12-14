@@ -80,7 +80,7 @@ impl Runtime {
         let mut value = self.status.clone();
         if value.get("ok").is_none() {
             value["ok"] = json!(self.phase != Phase::Error);
-            value["engine_version"] = json!("1.0.0");
+            value["engine_version"] = json!("0.1.0");
             value["mode"] = self.prefs["engine"]["mode"].clone();
             value["ipv6"] = self.prefs["engine"]["ipv6"].clone();
             value["network_filter"] = json!("");
@@ -493,7 +493,7 @@ pub fn run() {
             let mut files = settings::Files::new()?;
             let (prefs,warning) = files.load();
             let connect = prefs["general"]["auto_connect_on_start"] == true;
-            files.log("INFO","SDPI başlatıldı.",&prefs);
+            files.log("INFO","sbypass başlatıldı.",&prefs);
             let runtime = Runtime { files,resources:app.path().resource_dir()?,prefs,phase:Phase::Stopped,child:None,
                 status:json!({}),error:String::new(),warning,ping:None,polls:0,revision:0,generation:0,
                 fallback:Fallback::default(),strategy:None };
@@ -538,6 +538,6 @@ pub fn run() {
                 }
             }
         }),
-        Err(e) => eprintln!("SDPI başlatılamadı: {e}"),
+        Err(e) => eprintln!("sbypass başlatılamadı: {e}"),
     }
 }

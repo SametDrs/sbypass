@@ -12,17 +12,17 @@ pub struct Engine {
 impl Engine {
     pub fn spawn(resources: &Path, log_file: &Path, settings: &Value) -> Result<Self,String> {
         let mut dir = resources.join("engine");
-        if cfg!(debug_assertions) && !dir.join("sdpi-engine.exe").is_file() {
+        if cfg!(debug_assertions) && !dir.join("sbypass-engine.exe").is_file() {
             dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine");
         }
-        for file in ["sdpi-engine.exe","WinDivert.dll","WinDivert64.sys"] {
+        for file in ["sbypass-engine.exe","WinDivert.dll","WinDivert64.sys"] {
             if !dir.join(file).is_file() { return Err(format!("Motor dosyası bulunamadı: {file}")); }
         }
-        let mut cmd = Command::new(dir.join("sdpi-engine.exe"));
+        let mut cmd = Command::new(dir.join("sbypass-engine.exe"));
         let pid = std::process::id();
         let mode = settings["engine"]["mode"].as_str().unwrap_or("active");
         cmd.arg(match mode { "observe_divert"=>"--observe-divert","observe_sniff"=>"--observe-sniff",_=>"--active" })
-            .args(["--ipc","--quiet","--pipe-name"]).arg(format!("SDPI.Engine.{pid}"))
+            .args(["--ipc","--quiet","--pipe-name"]).arg(format!("sbypass.Engine.{pid}"))
             .arg("--gui-pid").arg(pid.to_string()).arg("--log-file").arg(log_file);
         if let Some(sid) = autostart::current_sid() { cmd.arg("--client-sid").arg(sid); }
         if settings["engine"]["ipv6"] == false { cmd.arg("--no-ipv6"); }
