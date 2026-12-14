@@ -29,6 +29,7 @@ add_library(sdpi_core STATIC
     native/windivert_manager.cpp
     native/ipc_server.cpp
     native/safety_manager.cpp
+    native/target_profiles.cpp
 )
 
 target_include_directories(sdpi_core
@@ -71,3 +72,9 @@ add_custom_command(TARGET sbypass-engine POST_BUILD
         "${CMAKE_CURRENT_SOURCE_DIR}/../engine/WinDivert64.sys"
     COMMENT "Motor ve surucu dosyalari engine/ dizinine kopyalaniyor"
 )
+
+enable_testing()
+file(GLOB SBYPASS_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
+add_executable(sbypass-tests ${SBYPASS_TEST_SOURCES})
+target_link_libraries(sbypass-tests PRIVATE sdpi_core)
+add_test(NAME sbypass-tests COMMAND sbypass-tests)

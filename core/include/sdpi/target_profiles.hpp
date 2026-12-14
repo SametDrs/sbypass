@@ -1,0 +1,42 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string_view>
+
+namespace discorddpi {
+
+enum class Profile : uint8_t {
+    Discord = 0,
+    Roblox = 1,
+    Browser = 2,
+};
+
+using ProfileSet = uint8_t;
+
+[[nodiscard]] constexpr ProfileSet profile_bit(Profile p) noexcept {
+    return static_cast<ProfileSet>(1u << static_cast<uint8_t>(p));
+}
+
+constexpr ProfileSet kAllProfiles = 0b111;
+
+[[nodiscard]] std::optional<ProfileSet> parse_profiles(std::string_view csv) noexcept;
+
+[[nodiscard]] std::optional<Profile> profile_for_exe_name(
+    std::wstring_view lower_file_name,
+    ProfileSet enabled) noexcept;
+
+[[nodiscard]] bool signer_allowed(Profile p, std::wstring_view subject) noexcept;
+
+[[nodiscard]] bool signer_allowed_for_exe(
+    Profile p,
+    std::wstring_view lower_file_name,
+    std::wstring_view subject) noexcept;
+
+[[nodiscard]] bool domain_in_profiles(
+    std::string_view wire_name,
+    ProfileSet enabled) noexcept;
+
+[[nodiscard]] bool profile_drops_quic(Profile p) noexcept;
+
+} // namespace discorddpi
