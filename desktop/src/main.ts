@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 type Phase = "stopped" | "starting" | "running" | "stopping" | "error";
 interface Preferences {
+  profiles: Record<"discord" | "roblox" | "browsers", boolean>;
   general: Record<string, boolean | string>;
   engine: Record<string, unknown>;
   tcp_strategy: Record<string, unknown>;
@@ -30,7 +31,7 @@ const button = (id: string) => element<HTMLButtonElement>(id);
 const phaseText: Record<Phase, [string, string]> = {
   stopped: ["Kapalı", "Bağlanmak için güç düğmesine basın."],
   starting: ["Bağlanıyor…", "Motorun hazır olması bekleniyor."],
-  running: ["Koruma aktif", "Discord trafiği yönlendiriliyor."],
+  running: ["Koruma aktif", "Seçili hedeflerin trafiği yönlendiriliyor."],
   stopping: ["Durduruluyor…", "Bağlantı güvenle kapatılıyor."],
   error: ["Hata", "Yeniden denemek için güç düğmesine basın."],
 };
@@ -62,7 +63,10 @@ function controls() {
   const phase = latest?.engine_state;
   button("power").disabled = pending || !phase || phase === "starting" || phase === "stopping";
   button("launch").disabled = pending || !latest || (latest.stats?.active_discord_processes ?? 0) > 0;
-  for (const id of ["repair", "settings-open", "save", "reset", "logs"]) button(id).disabled = pending || !latest;
+  for (const id of ["repair", "settings-open", "reset", "logs"]) button(id).disabled = pending || !latest;
+  const noTarget = !element("profile-options").querySelector("input:checked");
+  button("save").disabled = pending || !latest || noTarget;
+  element("profile-hint").hidden = !formBase || !noTarget;
 }
 function render(snapshot: Snapshot) {
   if (latest && latest.revision > snapshot.revision) return;
@@ -109,6 +113,9 @@ async function perform(job: () => Promise<void>, success?: string) {
 }
 
 const rows = [
+  ["profile-options", "profiles", "discord", "Discord"],
+  ["profile-options", "profiles", "roblox", "Roblox (oyun ve Studio)"],
+  ["profile-options", "profiles", "browsers", "Tarayıcılar (tüm siteler)"],
   ["general-options", "general", "start_with_windows", "Windows ile başlat"],
   ["general-options", "general", "start_minimized", "Simge durumunda başlat"],
   ["general-options", "general", "auto_connect_on_start", "Açılışta otomatik bağlan"],
@@ -132,6 +139,7 @@ for (const [group, , key, title] of rows) {
   label.append(title, input, track);
   element(group).append(label);
 }
+element("profile-options").addEventListener("change", controls);
 
 const splits = Array.from(document.querySelectorAll<HTMLInputElement>('input[name="split"]'));
 const fakes = Array.from(document.querySelectorAll<HTMLInputElement>('input[name="fake"]'));
@@ -146,6 +154,7 @@ function openSettings() {
   splits.forEach(input => { input.checked = input.value === formBase?.tcp_strategy.split_mode; });
   fakes.forEach(input => { input.checked = input.value === formBase?.engine.fake_mode; });
   stopPolicy.value = String(formBase.general.on_stop_discord_action);
+  controls();
   element("settings-panel").inert = false;
   element("dashboard").inert = true;
   document.body.classList.add("settings-open");
@@ -188,6 +197,7 @@ document.addEventListener("keydown", event => {
 });
 element("settings-form").onsubmit = event => {
   event.preventDefault();
+  if (button("save").disabled) return;
   void perform(() => finishSettings("save_settings", {settings: collect()}), "Ayarlar kaydedildi.");
 };
 button("reset").onclick = () => void perform(() => finishSettings("reset_settings"), "Varsayılan ayarlar uygulandı.");

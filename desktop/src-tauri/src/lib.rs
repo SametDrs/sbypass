@@ -4,6 +4,7 @@ mod discord;
 mod engine;
 mod ipc;
 mod ping;
+mod sdpi_check;
 mod settings;
 mod tray;
 
@@ -173,6 +174,10 @@ async fn start_op(app: &AppHandle, launch_discord: bool) -> Action {
         (rt.resources.clone(), log_file, rt.prefs.clone())
     };
     let result = async {
+        if sdpi_check::sdpi_engine_running() {
+            return Err(engine::engine_exit_message(3, true));
+        }
+        settings::validate_profiles(&prefs)?;
         // On any error the engine is dropped here, closing its job handle (kills the process).
         let child = Engine::spawn(&resources,&log_file?,&prefs)?;
         child.ready().await?;
@@ -239,6 +244,7 @@ async fn stop_op(app: &AppHandle, apply_action: bool) -> Action {
 
 /// Caller must hold `Shared::ops`.
 async fn save_op(app: &AppHandle, next: Value) -> Action {
+    settings::validate_profiles(&next)?;
     let state = app.state::<Shared>();
     let enabled = next["general"]["start_with_windows"] == true;
     let (previous, dir) = {

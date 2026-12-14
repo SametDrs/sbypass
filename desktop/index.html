@@ -45,7 +45,7 @@
           <p id="presence" class="presence">Denetleniyor…</p></div></div>
         <div class="discord-actions"><button id="launch">Discord'u başlat <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button><button id="repair"><svg class="icon" aria-hidden="true"><use href="#i-repair"></use></svg> Bağlantıyı onar</button></div>
       </section>
-      <p class="isolation"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg>Yalnızca Discord trafiği işlenir.</p>
+      <p class="isolation"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg>Yalnızca seçili hedeflerin trafiği işlenir.</p>
     </main>
     <footer><button id="settings-open"><svg class="icon" aria-hidden="true"><use href="#i-gear"></use></svg> Ayarlar</button><div><button id="github" title="GitHub profilini aç" aria-label="GitHub profilini aç"><svg class="icon" aria-hidden="true"><use href="#i-code"></use></svg></button><span class="version">v0.1.0</span></div></footer>
   </div>
@@ -53,6 +53,10 @@
     <header class="panel-header"><button id="back" aria-label="Ana ekrana dön"><svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg></button><h1 id="settings-title">Ayarlar</h1></header>
     <form id="settings-form">
       <div class="settings-scroll">
+        <fieldset aria-describedby="profile-hint"><legend>Hedefler</legend>
+          <div class="group" id="profile-options"></div>
+          <p id="profile-hint" role="alert" hidden>En az bir hedef açık olmalı.</p>
+        </fieldset>
         <fieldset><legend>Genel</legend><div class="group" id="general-options"></div></fieldset>
         <fieldset><legend>Bağlantı</legend><div class="group"><div class="split-row"><span id="split-label">Bölme modu</span>
           <div class="segment" role="radiogroup" aria-labelledby="split-label">

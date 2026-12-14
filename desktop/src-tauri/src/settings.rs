@@ -15,6 +15,7 @@ use windows::{core::{BOOL,GUID,PCWSTR}, Win32::{
 pub fn defaults() -> Value {
     json!({
         "schema_version": 1,
+        "profiles": {"discord":true, "roblox":true, "browsers":true},
         "general": {"start_with_windows":false, "start_minimized":false, "auto_connect_on_start":false,
             "minimize_to_tray":false, "auto_fallback":true, "auto_detect_discord":true,
             "launch_discord_on_start":false, "on_stop_discord_action":"reset_connections",
@@ -31,7 +32,7 @@ pub fn defaults() -> Value {
 
 pub fn normalize(raw: &Value) -> Value {
     let mut out = defaults();
-    for group in ["general","process_match","engine","tcp_strategy"] {
+    for group in ["general","profiles","process_match","engine","tcp_strategy"] {
         if let Some(fields) = out[group].as_object_mut() {
             for (key, field) in fields {
                 if field.is_boolean() {
@@ -76,6 +77,38 @@ pub fn normalize(raw: &Value) -> Value {
         if !sorted.is_empty() { out["tcp_strategy"]["target_ports"] = json!(sorted.into_iter().take(16).collect::<Vec<_>>()); }
     }
     out
+}
+
+pub fn enabled_profiles(settings: &Value) -> Vec<&'static str> {
+    ["discord", "roblox", "browsers"].into_iter()
+        .filter(|key| settings["profiles"][*key] == true)
+        .collect()
+}
+
+pub fn validate_profiles(settings: &Value) -> Result<(), String> {
+    if enabled_profiles(settings).is_empty() {
+        return Err("En az bir hedef açık olmalı.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_profiles_disabled_is_invalid() {
+        let settings = normalize(&json!({"profiles":{"discord":false, "roblox":false, "browsers":false}}));
+        assert_eq!(validate_profiles(&settings).unwrap_err(), "En az bir hedef açık olmalı.");
+    }
+
+    #[test]
+    fn profiles_only_accept_known_booleans() {
+        let settings = normalize(&json!({"profiles":{"roblox":"yes"}}));
+        assert_eq!(settings["profiles"]["roblox"], true);
+        let settings = normalize(&json!({"profiles":{"discord":false, "browsers":false, "unknown":true}}));
+        assert_eq!(settings["profiles"], json!({"discord":false, "roblox":true, "browsers":false}));
+    }
 }
 
 // SYSTEM and Administrators only, protected from the parent's (user-writable) inherited ACEs.

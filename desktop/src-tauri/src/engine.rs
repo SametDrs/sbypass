@@ -1,12 +1,51 @@
-use crate::{autostart, child::Child, ipc::Pipe};
+use crate::{autostart, child::Child, ipc::Pipe, sdpi_check::sdpi_engine_running, settings::enabled_profiles};
 use serde_json::{json, Value};
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout_at, Instant};
+
+pub fn engine_args(settings: &Value, pipe: &str, gui_pid: u32, log: &Path, sid: Option<&str>) -> Vec<String> {
+    let mode = settings["engine"]["mode"].as_str().unwrap_or("active");
+    let mode_flag = match mode {
+        "observe_divert" => "--observe-divert",
+        "observe_sniff" => "--observe-sniff",
+        _ => "--active",
+    };
+    let mut args = vec![
+        mode_flag.into(), "--ipc".into(), "--quiet".into(),
+        "--pipe-name".into(), pipe.into(), "--gui-pid".into(), gui_pid.to_string(),
+        "--log-file".into(), log.to_string_lossy().into_owned(),
+        "--profiles".into(), enabled_profiles(settings).join(","),
+    ];
+    if let Some(sid) = sid { args.extend(["--client-sid".to_owned(), sid.to_owned()]); }
+    if settings["engine"]["ipv6"] == false { args.push("--no-ipv6".into()); }
+    if settings["engine"]["dns_fix"] == false { args.push("--no-dns-fix".into()); }
+    if settings["general"]["on_stop_discord_action"] == "reset_connections" {
+        args.push("--reset-discord-on-stop".into());
+    }
+    if mode == "active" {
+        args.extend([
+            "--split-mode", settings["tcp_strategy"]["split_mode"].as_str().unwrap_or("record_and_sni"),
+            if settings["tcp_strategy"]["reverse_order"] == true { "--reverse-frag" } else { "--no-reverse-frag" },
+            "--fake", settings["engine"]["fake_mode"].as_str().unwrap_or("off"),
+            "--discord-quic", settings["quic_strategy"]["mode"].as_str().unwrap_or("observe"),
+        ].map(str::to_owned));
+    }
+    args
+}
+
+pub fn engine_exit_message(code: i32, sdpi_running: bool) -> String {
+    match code {
+        3 if sdpi_running => "SDPI çalışıyor. sbypass'ı başlatmadan önce SDPI'yi kapatın.".into(),
+        3 => "Bu bilgisayarda başka bir sbypass motoru çalışıyor.".into(),
+        _ => format!("Motor kapandı ({code})."),
+    }
+}
 
 pub struct Engine {
     child: Child,
     pipe: Arc<Pipe>,
     launch_config: Value,
+    launch_profiles: Value,
 }
 
 impl Engine {
@@ -20,34 +59,24 @@ impl Engine {
         }
         let mut cmd = Command::new(dir.join("sbypass-engine.exe"));
         let pid = std::process::id();
-        let mode = settings["engine"]["mode"].as_str().unwrap_or("active");
-        cmd.arg(match mode { "observe_divert"=>"--observe-divert","observe_sniff"=>"--observe-sniff",_=>"--active" })
-            .args(["--ipc","--quiet","--pipe-name"]).arg(format!("sbypass.Engine.{pid}"))
-            .arg("--gui-pid").arg(pid.to_string()).arg("--log-file").arg(log_file);
-        if let Some(sid) = autostart::current_sid() { cmd.arg("--client-sid").arg(sid); }
-        if settings["engine"]["ipv6"] == false { cmd.arg("--no-ipv6"); }
-        if settings["engine"]["dns_fix"] == false { cmd.arg("--no-dns-fix"); }
-        if settings["general"]["on_stop_discord_action"] == "reset_connections" { cmd.arg("--reset-discord-on-stop"); }
-        if mode == "active" {
-            cmd.arg("--split-mode").arg(settings["tcp_strategy"]["split_mode"].as_str().unwrap_or("record_and_sni"))
-                .arg(if settings["tcp_strategy"]["reverse_order"] == true { "--reverse-frag" } else { "--no-reverse-frag" })
-                .arg("--fake").arg(settings["engine"]["fake_mode"].as_str().unwrap_or("off"))
-                .arg("--discord-quic").arg(settings["quic_strategy"]["mode"].as_str().unwrap_or("observe"));
-        }
+        cmd.args(engine_args(settings, &format!("sbypass.Engine.{pid}"), pid, log_file, autostart::current_sid().as_deref()));
         let child = Child::spawn(&cmd,&dir).map_err(|e| format!("Motor başlatılamadı: {e}"))?;
         Ok(Self {
             pipe: Arc::new(Pipe::new(child.pid)),
             child,
             launch_config: settings["engine"].clone(),
+            launch_profiles: settings["profiles"].clone(),
         })
     }
 
     pub fn requires_restart(&self, settings: &Value) -> bool {
-        ["ipv6", "dns_fix", "mode", "fake_mode"].iter().any(|key| self.launch_config[key] != settings["engine"][key])
+        self.launch_profiles != settings["profiles"] ||
+            ["ipv6", "dns_fix", "mode", "fake_mode"].iter().any(|key| self.launch_config[key] != settings["engine"][key])
     }
 
     pub fn exited(&self) -> Result<Option<String>, String> {
-        self.child.exit_code().map(|exit| exit.map(|code|format!("Motor kapandı ({code})."))).map_err(|e|e.to_string())
+        let exit = self.child.exit_code().map_err(|e| e.to_string())?;
+        Ok(exit.map(|code| engine_exit_message(code as i32, code == 3 && sdpi_engine_running())))
     }
 
     pub async fn ready(&self) -> Result<(),String> {
@@ -89,5 +118,34 @@ pub async fn configure(pipe: &Pipe, settings: &Value) -> Result<(),String> {
         "split_mode":settings["tcp_strategy"]["split_mode"],"reverse_order":settings["tcp_strategy"]["reverse_order"],
         "quic_strategy":settings["quic_strategy"]["mode"],
         "reset_discord_on_stop":settings["general"]["on_stop_discord_action"]=="reset_connections"})).await.map(|_|())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::defaults;
+
+    #[test]
+    fn default_args_include_ordered_profiles_and_pipe() {
+        let args = engine_args(&defaults(), "sbypass.Engine.42", 42, Path::new("engine.log"), None);
+        assert!(args.windows(2).any(|pair| pair == ["--profiles", "discord,roblox,browsers"]));
+        assert!(args.windows(2).any(|pair| pair == ["--pipe-name", "sbypass.Engine.42"]));
+    }
+
+    #[test]
+    fn discord_only_args_preserve_reset_on_stop() {
+        let mut settings = defaults();
+        settings["profiles"] = json!({"discord":true, "roblox":false, "browsers":false});
+        let args = engine_args(&settings, "sbypass.Engine.42", 42, Path::new("engine.log"), None);
+        assert!(args.windows(2).any(|pair| pair == ["--profiles", "discord"]));
+        assert!(args.iter().any(|arg| arg == "--reset-discord-on-stop"));
+    }
+
+    #[test]
+    fn mutex_error_identifies_the_running_engine() {
+        assert_eq!(engine_exit_message(3, true), "SDPI çalışıyor. sbypass'ı başlatmadan önce SDPI'yi kapatın.");
+        assert!(engine_exit_message(3, false).contains("başka bir sbypass motoru"));
+        assert_eq!(engine_exit_message(1, true), "Motor kapandı (1).");
+    }
 }
 
