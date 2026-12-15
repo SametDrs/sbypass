@@ -245,6 +245,42 @@ bool domain_in_profiles(std::string_view wire_name, ProfileSet enabled) noexcept
     return false;
 }
 
+std::string_view sni_for_log(Profile profile, std::string_view sni) noexcept {
+    constexpr std::string_view hidden = "<hidden>";
+    if (profile != Profile::Discord && profile != Profile::Roblox) {
+        return hidden;
+    }
+    if (sni.empty()) {
+        return "<unavailable>";
+    }
+
+    // Encode the dotted TLS name for the existing DNS allowlist matcher.
+    std::array<char, 255> wire{};
+    if (sni.size() > wire.size() - 2) {
+        return hidden;
+    }
+    std::size_t pos = 0;
+    auto remaining = sni;
+    for (;;) {
+        const auto dot = remaining.find('.');
+        const auto label = remaining.substr(0, dot);
+        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-' ||
+            label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+                != std::string_view::npos) {
+            return hidden;
+        }
+        wire[pos++] = static_cast<char>(label.size());
+        label.copy(wire.data() + pos, label.size());
+        pos += label.size();
+        if (dot == std::string_view::npos) {
+            break;
+        }
+        remaining.remove_prefix(dot + 1);
+    }
+    const std::string_view wire_name(wire.data(), pos + 1); // Include the zero root label.
+    return domain_in_profiles(wire_name, profile_bit(profile)) ? sni : hidden;
+}
+
 bool profile_drops_quic(Profile p) noexcept {
     switch (p) {
     case Profile::Discord:

@@ -331,18 +331,22 @@ void ProcessTracker::log_signer_mismatch_once(
     if (log_ == nullptr || !log_->enabled()) {
         return;
     }
-    bool first = false;
+    constexpr std::size_t kMismatchLogLimit = 1024;
+    bool limit_reached = false;
     {
         std::lock_guard lock(mismatch_log_mutex_);
-        if (logged_signer_mismatches_.size() < 1024) {
-            first = logged_signer_mismatches_.insert(normalized_path).second;
+        if (logged_signer_mismatches_.size() >= kMismatchLogLimit ||
+            !logged_signer_mismatches_.insert(normalized_path).second) {
+            return;
         }
+        limit_reached = logged_signer_mismatches_.size() == kMismatchLogLimit;
     }
-    if (first) {
-        log_->write(
-            "profile-signer-mismatch path={} subject={}",
-            quote_log_field(wide_to_utf8(exe_path)),
-            quote_log_field(wide_to_utf8(signer_subject)));
+    log_->write(
+        "profile-signer-mismatch path={} subject={}",
+        quote_log_field(wide_to_utf8(exe_path)),
+        quote_log_field(wide_to_utf8(signer_subject)));
+    if (limit_reached) {
+        log_->write("profile-signer-mismatch log limit reached");
     }
 }
 
@@ -354,7 +358,8 @@ std::optional<Profile> ProcessTracker::matches_discord_binary_unlocked(
         return std::nullopt;
     }
     const std::wstring_view file_name = extract_file_name(norm_path);
-    const auto candidate_profile = profile_for_exe_name(file_name, config_.enabled_profiles);
+    const auto eligible = config_.eligible_profiles();
+    const auto candidate_profile = profile_for_exe_name(file_name, eligible);
     if (!candidate_profile.has_value()) {
         return std::nullopt;
     }
@@ -372,7 +377,7 @@ std::optional<Profile> ProcessTracker::matches_discord_binary_unlocked(
         norm_path,
         out_sig.signer_subject,
         out_sig.signature_valid,
-        config_.enabled_profiles,
+        eligible,
         normalized_roots_);
     out_sig.signer_matched = (decision.reason == TargetReason::Matched);
     if (decision.reason == TargetReason::SignerMismatch) {
@@ -454,6 +459,17 @@ std::vector<uint32_t> ProcessTracker::scan_and_reap() {
     }
     CloseHandle(snap);
 
+    const auto update_child_role_locked = [this](ProcessIdentity& identity) {
+        if (identity.profile != Profile::Discord || identity.role != ProcessRole::Main ||
+            identity.parent_pid == 0) {
+            return;
+        }
+        const auto parent = discord_procs_.find(identity.parent_pid);
+        if (parent != discord_procs_.end() && parent->second.identity.profile == Profile::Discord) {
+            identity.role = ProcessRole::OtherChild;
+        }
+    };
+
     for (const auto& rp : snapshot_procs) {
         {
             std::shared_lock lock(mutex_);
@@ -467,11 +483,7 @@ std::vector<uint32_t> ProcessTracker::scan_and_reap() {
             auto it = discord_procs_.find(rp.pid);
             if (it != discord_procs_.end()) {
                 it->second.identity.parent_pid = rp.parent_pid;
-                const bool parent_is_discord =
-                    (discord_procs_.find(rp.parent_pid) != discord_procs_.end());
-                if (parent_is_discord && it->second.identity.role == ProcessRole::Main) {
-                    it->second.identity.role = ProcessRole::OtherChild;
-                }
+                update_child_role_locked(it->second.identity);
             }
         }
     }
@@ -482,13 +494,7 @@ std::vector<uint32_t> ProcessTracker::scan_and_reap() {
     {
         std::unique_lock lock(mutex_);
         for (auto& [pid, tracked] : discord_procs_) {
-            if (tracked.identity.parent_pid != 0) {
-                const bool parent_is_discord =
-                    (discord_procs_.find(tracked.identity.parent_pid) != discord_procs_.end());
-                if (parent_is_discord && tracked.identity.role == ProcessRole::Main) {
-                    tracked.identity.role = ProcessRole::OtherChild;
-                }
-            }
+            update_child_role_locked(tracked.identity);
         }
     }
 
@@ -606,7 +612,8 @@ uint32_t ProcessTracker::active_discord_count() const {
     uint32_t count = 0;
     std::shared_lock lock(mutex_);
     for (const auto& [pid, tracked] : discord_procs_) {
-        if (!is_handle_exited(static_cast<HANDLE>(tracked.sync_handle))) {
+        if (tracked.identity.profile == Profile::Discord &&
+            !is_handle_exited(static_cast<HANDLE>(tracked.sync_handle))) {
             ++count;
         }
     }

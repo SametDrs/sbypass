@@ -126,6 +126,29 @@ void test_malformed_wire_names() {
     CHECK(!domain_in_profiles(missing_root, kAllProfiles));
 }
 
+void test_sni_for_log() {
+    CHECK(sni_for_log(Profile::Discord, "discord.com") == "discord.com");
+    CHECK(sni_for_log(Profile::Discord, "Gateway.Discord.GG") == "Gateway.Discord.GG");
+    CHECK(sni_for_log(Profile::Roblox, "tr.rbxcdn.com") == "tr.rbxcdn.com");
+    CHECK(sni_for_log(Profile::Discord, "") == "<unavailable>");
+    CHECK(sni_for_log(Profile::Browser, "discord.com") == "<hidden>");
+    CHECK(sni_for_log(Profile::Browser, "roblox.com") == "<hidden>");
+    CHECK(sni_for_log(Profile::Browser, "example.org") == "<hidden>");
+    CHECK(sni_for_log(Profile::Discord, "roblox.com") == "<hidden>");
+    CHECK(sni_for_log(Profile::Roblox, "discord.com") == "<hidden>");
+    CHECK(sni_for_log(Profile::Discord, "notdiscord.com") == "<hidden>");
+    CHECK(sni_for_log(Profile::Roblox, "roblox.com.example.org") == "<hidden>");
+    CHECK(sni_for_log(Profile::Discord, "a..discord.com") == "<hidden>");
+    CHECK(sni_for_log(Profile::Discord, "private.example/host.discord.com") == "<hidden>");
+    CHECK(sni_for_log(Profile::Discord, std::string_view("a\0.discord.com", 14)) == "<hidden>");
+    const std::string label(63, 'a');
+    const auto prefix = label + "." + label + "." + label + ".";
+    const auto max_name = prefix + std::string(50, 'b') + ".roblox.com";
+    CHECK(sni_for_log(Profile::Roblox, max_name) == max_name);
+    CHECK(sni_for_log(Profile::Roblox, prefix + "b" + max_name) == "<hidden>");
+    CHECK(sni_for_log(Profile::Roblox, label + "b.roblox.com") == "<hidden>");
+}
+
 void test_profile_drops_quic() {
     CHECK(profile_drops_quic(Profile::Discord));
     CHECK(profile_drops_quic(Profile::Roblox));
@@ -140,6 +163,7 @@ struct Registrar {
         sbypass_test::register_test("domain_in_profiles", &test_domain_in_profiles);
         sbypass_test::register_test("wire_name_limits", &test_wire_name_limits);
         sbypass_test::register_test("malformed_wire_names", &test_malformed_wire_names);
+        sbypass_test::register_test("sni_for_log", &test_sni_for_log);
         sbypass_test::register_test("profile_drops_quic", &test_profile_drops_quic);
     }
 };

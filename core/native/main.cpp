@@ -7,6 +7,7 @@
 
 #include <windows.h>
 
+#include "sdpi/engine_log.hpp"
 #include "sdpi/flow_tracker.hpp"
 #include "sdpi/ipc_server.hpp"
 #include "sdpi/process_tracker.hpp"
@@ -133,10 +134,11 @@ void print_processes_and_flows(
     }
 }
 
-int run_check_processes(discorddpi::ProfileSet enabled_profiles) {
+int run_check_processes(discorddpi::ProfileSet enabled_profiles, const std::filesystem::path& log_path) {
+    discorddpi::EngineLog log(log_path);
     discorddpi::ProcessTrackerConfig pt_cfg{};
     pt_cfg.enabled_profiles = enabled_profiles;
-    discorddpi::ProcessTracker pt(std::move(pt_cfg));
+    discorddpi::ProcessTracker pt(std::move(pt_cfg), &log);
     pt.prewarm_signatures();
     pt.scan_and_reap();
 
@@ -363,7 +365,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
     }
 
     if (cmd == CliCommand::CheckProcesses) {
-        return run_check_processes(enabled_profiles);
+        return run_check_processes(enabled_profiles, log_path);
     }
 
     if (!duration_specified) {

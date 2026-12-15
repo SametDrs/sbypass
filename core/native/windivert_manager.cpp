@@ -12,6 +12,7 @@
 #include "windivert.h"
 
 #include "sdpi/packet_filter.hpp"
+#include "sdpi/target_profiles.hpp"
 #include "sdpi/windivert_manager.hpp"
 
 #include <cstring>
@@ -428,7 +429,7 @@ void WinDivertManager::handle_verified_discord_packet(
                     log_.write("tls split pid={} remote={}{}{}:{} sni={} split_mode={} fake={}{} segments_sent={}/{}",
                                tls_pid.value(), flow_key.is_ipv6() ? "[" : "", remote,
                                flow_key.is_ipv6() ? "]" : "", flow_key.remote_port,
-                               quote_log_field(sni.empty() ? "<unavailable>" : sni),
+                               quote_log_field(sni_for_log(*flow_prof, sni)),
                                to_string(decision.split_mode), to_string(decision.fake_mode),
                                decision.fake_mode == FakeMode::None ? "" : (fake_sent ? "(sent)" : "(failed)"),
                                injected, decision.segments.size());

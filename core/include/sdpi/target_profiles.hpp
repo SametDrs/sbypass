@@ -37,6 +37,8 @@ constexpr ProfileSet kAllProfiles = 0b111;
     std::string_view wire_name,
     ProfileSet enabled) noexcept;
 
+[[nodiscard]] std::string_view sni_for_log(Profile profile, std::string_view sni) noexcept;
+
 [[nodiscard]] bool profile_drops_quic(Profile p) noexcept;
 
 } // namespace discorddpi

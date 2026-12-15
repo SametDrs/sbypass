@@ -19,6 +19,18 @@ const std::vector<std::wstring>& sample_discord_roots() {
     return kRoots;
 }
 
+void test_unverified_profiles() {
+    ProcessTrackerConfig config{};
+    config.enabled_profiles = kAllProfiles;
+    CHECK(config.eligible_profiles() == kAllProfiles);
+    config.verify_signature = false;
+    CHECK(config.eligible_profiles() == profile_bit(Profile::Discord));
+    CHECK(!profile_for_exe_name(L"chrome.exe", config.eligible_profiles()));
+    CHECK(!profile_for_exe_name(L"robloxstudiobeta.exe", config.eligible_profiles()));
+    config.enabled_profiles = profile_bit(Profile::Browser);
+    CHECK(config.eligible_profiles() == 0);
+}
+
 void test_discord_under_root_matched() {
     const TargetDecision d = decide_target(
         L"c:\\users\\alice\\appdata\\local\\discord\\app-1.0.9001\\discord.exe",
@@ -127,6 +139,7 @@ void test_chrome_signer_mismatch() {
 
 struct Registrar {
     Registrar() {
+        sbypass_test::register_test("unverified_profiles", &test_unverified_profiles);
         sbypass_test::register_test(
             "decide_target_discord_under_root", &test_discord_under_root_matched);
         sbypass_test::register_test(

@@ -44,10 +44,15 @@ struct ProcessTrackerConfig {
         L"%LOCALAPPDATA%\\DiscordPTB",
         L"%LOCALAPPDATA%\\DiscordCanary",
     };
-    std::wstring required_signer{};
     bool verify_signature{true};
     bool discover_all_user_profiles{true};
     ProfileSet enabled_profiles{profile_bit(Profile::Discord)};
+
+    [[nodiscard]] ProfileSet eligible_profiles() const noexcept {
+        // Only the legacy Discord profile supports running without verification.
+        return verify_signature ? enabled_profiles
+            : static_cast<ProfileSet>(enabled_profiles & profile_bit(Profile::Discord));
+    }
 };
 
 class ProcessTracker {
