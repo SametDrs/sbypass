@@ -1,16 +1,104 @@
-# sbypass
+# sbypass — Selective DPI Bypass
 
-sbypass, Windows üzerinde DPI engellerini yerel olarak aşmaya yarar. Discord profili kullanılabilir. Roblox ve Tarayıcılar profilleri planlanmaktadır.
+<p align="center">
+  <img src="assets/logo.png" width="112" height="112" alt="sbypass Logo">
+  <br>
+  <b>Windows 11 x64 için profil tabanlı, süreç bazlı DPI baypas çözümü: Discord, Roblox ve tarayıcılar.</b>
+  <br>
+  <sub>Geliştirici: <a href="https://github.com/SametDrs">SametDrs</a></sub>
+</p>
 
-sbypass, SDPI projesinden türetilmiştir. İki uygulamayı aynı anda çalıştırmayın.
+<p align="center">
+  <img src="assets/ekrangoruntusu.png" width="360" alt="sbypass arayüzü">
+</p>
 
-## Derleme
+> sbypass, [SDPI](https://github.com/SametDrs/DiscordDPI) projesinden türetilmiştir. İki uygulamayı aynı anda çalıştırmayın; sbypass, SDPI açıkken uyarı verir.
 
-Proje kök dizininde aşağıdaki komutları sırayla çalıştırın.
+---
+
+## 🎯 Neden sbypass?
+
+SDPI yalnızca Discord için çalışıyordu. Aynı engel Roblox'u (site, istemci indirme, Studio) ve birçok başka siteyi de etkiliyor:
+
+* **DNS + SNI engeli:** ISS, engelli alan adları için A ve AAAA sorgularına engel sayfası adresi (`195.175.254.2`, `2a01:358:4014:a00::3`) döndürür, ardından TLS SNI'ye göre bağlantıyı keser. Yalnızca DNS değiştirmek yetmez.
+* **Sistem geneli araçların yan etkileri:** Tüm trafiği yönlendiren araçlar antivirüs yazılımlarıyla çakışabilir, oyun ve bankacılık trafiğini bozabilir.
+
+**sbypass**, tüm internet bağlantısına dokunmak yerine yalnızca seçtiğiniz profillere ait süreçlerin (`PID` bazlı) paketlerini işler.
+
+---
+
+## 🧩 Profiller
+
+Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil açık olmalıdır.
+
+| Profil | Kapsam |
+|---|---|
+| **Discord** | `%LOCALAPPDATA%\Discord*` altındaki, `"Discord Inc."` imzalı Discord süreçleri |
+| **Roblox** | Roblox Player ve Roblox Studio (imzacı doğrulamalı); roblox.com ve rbxcdn alan adları için DNS düzeltme |
+| **Tarayıcılar** | Chrome, Edge, Firefox, Brave, Opera (imzacı doğrulamalı); tarayıcının tüm trafiği için baypas |
+
+---
+
+## 🚀 Öne Çıkan Özellikler
+
+- **Süreç Bazlı İzolasyon:** Hedef süreçler exe adı ve Authenticode imzacısıyla doğrulanır. Profil dışı uygulamaların paketleri asla değiştirilmez (`packets_non_discord_modified == 0`).
+- **Zehirli DNS Koruması:** ISS'nin döndürdüğü engel sayfası adresleri yakalanır ve DNS-over-HTTPS (Cloudflare/Google) ile doğru adreslerle değiştirilir. Tarayıcıda "Güvenli DNS" ayarına gerek kalmaz.
+- **Alan Adı Bazlı DNS Düzeltme:** Yalnızca açık profillerin alan adları düzeltilir; diğer DNS trafiğine dokunulmaz ve kaydı tutulmaz.
+- **Gizlilik:** Tarayıcı trafiğinde ziyaret edilen sitelerin adları (SNI) günlüğe yazılmaz.
+- **Ses, Görüntü ve Oyun Trafiği:** UDP (RTP/DTLS, Roblox oyun trafiği) doğrudan geçer; gecikme eklenmez.
+- **Canlı Ping Göstergesi**, **Tek Tıkla Bağlantı Onarımı** ve **Otomatik Mod Geçişi** SDPI'den devralınmıştır.
+- **Sistem Tepsisi:** Windows açılışında sessizce başlayabilir, pencere kapatıldığında tepside çalışmaya devam eder.
+
+---
+
+## 🛠️ Hızlı Başlangıç
+
+1. `sbypass_0.1.0_x64-setup.exe` dosyasını çalıştırın ve yönetici iznini (UAC) onaylayın.
+2. **Hedefler** bölümünden istediğiniz profilleri seçin.
+3. Ortadaki güç düğmesine basın. Halka yeşile döndüğünde trafik yönlendiriliyordur.
+
+Ayarlar ve günlükler `%ProgramData%\sbypass` altında tutulur. Kaldırmak için Windows "Uygulamalar" listesinden **sbypass**'ı kaldırın.
+
+### Kaynaktan derleme
 
 ```powershell
+# 1) Paket motoru (C++ / WinDivert) -> engine/sbypass-engine.exe
 cmake -S core -B core/build -G "Visual Studio 17 2022" -A x64
 cmake --build core/build --config Release
+
+# 2) Masaüstü uygulaması (Tauri 2) ve kurulum dosyası
 cd desktop
-npm run tauri build
+npm install
+npm run tauri build   # -> src-tauri/target/release/bundle/nsis/sbypass_0.1.0_x64-setup.exe
 ```
+
+---
+
+## ⚙️ Gereksinimler
+
+- **İşletim Sistemi:** Windows 10 / 11 (64-bit), WebView2 (Windows 11'de hazır gelir)
+- **Derleme için:** Visual Studio 2022 Build Tools (C++), Rust (stable), Node.js 20+
+- **Ağ Sürücüsü:** WinDivert 2.2.2 (resmî imzalı ikili dosyalar `engine/` ve `drivers/` dizininde hazırdır)
+
+---
+
+## 🔒 Güvenlik ve Mimari İlkeleri
+
+1. **Kill-Switch Yoktur:** Motor durdurulduğunda genel internet bağlantısı asla kesilmez.
+2. **Güvenli Soket Yönetimi:** Motor kapandığında yalnızca hedef süreçlerin oturumları etkilenir; diğer uygulamalar kesintisiz çalışır.
+3. **Korumalı IPC İletişimi:** C++ paket motoru ile Tauri arayüzü arasındaki iletişim, kullanıcının SID'ine kilitlenmiş yerel Named Pipe DACL ile korunur.
+4. **SDPI'den Yalıtım:** Ayrı mutex, pipe, görev ve veri klasörü kullanır; SDPI kurulumuna dokunmaz.
+
+---
+
+## 💡 Teşekkür & Referanslar
+
+* **[GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI)** (by ValdikSS) — Pasif DPI engelleme analizi ve TCP/TLS paket bölümleme teknikleri.
+* **[Zapret](https://github.com/bol-van/zapret)** (by bol-van) — Gelişmiş multi-platform DPI atlatma teknikleri ve stratejileri.
+
+---
+
+## 📄 Lisans
+
+Bu proje [Apache License 2.0](LICENSE) kapsamında lisanslanmıştır.  
+Kullanılan harici bileşen: [WinDivert](https://reqrypt.org/windivert.html) (LGPL-3.0 / GPL-2.0).
