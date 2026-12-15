@@ -12,7 +12,7 @@
   <img src="assets/ekrangoruntusu.png" width="360" alt="sbypass arayüzü">
 </p>
 
-> sbypass, [SDPI](https://github.com/SametDrs/DiscordDPI) projesinden türetilmiştir. İki uygulamayı aynı anda çalıştırmayın; sbypass, SDPI açıkken uyarı verir.
+> sbypass, SDPI projesinden türetilmiştir. İki uygulamayı aynı anda çalıştırmayın; sbypass, SDPI açıkken uyarı verir.
 
 ---
 
