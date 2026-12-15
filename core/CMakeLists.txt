@@ -25,6 +25,7 @@ add_library(sdpi_core STATIC
     native/flow_tracker.cpp
     native/socket_monitor.cpp
     native/dns_fixer.cpp
+    native/dns_poison.cpp
     native/engine_log.cpp
     native/windivert_manager.cpp
     native/ipc_server.cpp
@@ -78,3 +79,6 @@ file(GLOB SBYPASS_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/te
 add_executable(sbypass-tests ${SBYPASS_TEST_SOURCES})
 target_link_libraries(sbypass-tests PRIVATE sdpi_core)
 add_test(NAME sbypass-tests COMMAND sbypass-tests)
+# Offline packet tests use the WinDivert checksum and filter helpers.
+set_tests_properties(sbypass-tests PROPERTIES
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${WINDIVERT_LIB_DIR}")

@@ -13,6 +13,7 @@
 #include "windivert.h"
 
 #include "sdpi/dns_fixer.hpp"
+#include "sdpi/dns_poison.hpp"
 #include "sdpi/engine_log.hpp"
 #include "sdpi/types.hpp"
 
@@ -35,12 +36,9 @@
 namespace discorddpi {
 namespace {
 
-using Bytes = std::span<const uint8_t>;
+using namespace dns_wire;
 using InternetHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 
-constexpr std::size_t kHeaderSize = 12;
-constexpr std::size_t kQuestionTailSize = 4;
-constexpr std::size_t kMaxNameSize = 255;
 constexpr std::size_t kUdpHeaderSize = 8;
 constexpr std::size_t kIpv4HeaderSize = 20;
 constexpr std::size_t kIpv6HeaderSize = 40;
@@ -52,24 +50,10 @@ constexpr std::size_t kMaxCacheEntries = 1024;
 constexpr std::size_t kMaxDohBody = 65535;
 constexpr int kDohIoTimeoutMs = 1200;
 constexpr auto kQueryTimeout = std::chrono::seconds(5);
-constexpr uint16_t kTypeA = 1;
-constexpr uint16_t kTypeCname = 5;
-constexpr uint16_t kTypeOpt = 41;
-constexpr uint16_t kClassIn = 1;
-constexpr uint16_t kQr = 0x8000;
-constexpr uint16_t kTc = 0x0200;
 constexpr uint16_t kRd = 0x0100;
 constexpr uint16_t kRa = 0x0080;
 
 constexpr std::string_view kResolvers[] = {"1.1.1.1", "1.0.0.1", "8.8.8.8"};
-
-constexpr uint16_t read_u16(const uint8_t* bytes) noexcept {
-    return static_cast<uint16_t>((static_cast<uint16_t>(bytes[0]) << 8) | bytes[1]);
-}
-
-uint32_t read_u32(const uint8_t* bytes) noexcept {
-    return (static_cast<uint32_t>(read_u16(bytes)) << 16) | read_u16(bytes + 2);
-}
 
 void write_u16(uint8_t* bytes, uint16_t value) noexcept {
     bytes[0] = static_cast<uint8_t>(value >> 8);
@@ -81,66 +65,9 @@ void write_u32(uint8_t* bytes, uint32_t value) noexcept {
     write_u16(bytes + 2, static_cast<uint16_t>(value));
 }
 
-struct DnsName {
-    // Keep label lengths in the key so a literal '.' within a label stays distinct.
-    std::array<char, kMaxNameSize> wire{};
-    std::size_t size{0};
-
-    [[nodiscard]] std::string_view view() const noexcept { return {wire.data(), size}; }
-};
-
-bool read_name(Bytes message, std::size_t& cursor, DnsName& name, bool compress) noexcept {
-    std::size_t pos = cursor;
-    std::size_t limit = message.size();
-    unsigned jumps = 0;
-    name.size = 0;
-    while (pos < limit) {
-        const uint8_t len = message[pos++];
-        if ((len & 0xc0) == 0xc0) {
-            if (!compress || pos == limit || ++jumps > 128) {
-                return false;
-            }
-            const std::size_t target = (static_cast<std::size_t>(len & 0x3f) << 8) | message[pos];
-            // Each pointer must end the current name and refer to already encoded data.
-            // Lowering the limit also rejects names that revisit the same bytes.
-            if (target < kHeaderSize || target >= pos - 1) {
-                return false;
-            }
-            if (jumps == 1) {
-                cursor = pos + 1;
-            }
-            limit = pos - 1;
-            pos = target;
-            continue;
-        }
-        if (len > 63 || len > limit - pos || name.size + 1 + len > name.wire.size()) {
-            return false;
-        }
-        name.wire[name.size++] = static_cast<char>(len);
-        if (len == 0) {
-            if (jumps == 0) {
-                cursor = pos;
-            }
-            return true;
-        }
-        for (unsigned i = 0; i < len; ++i) {
-            const uint8_t byte = message[pos++];
-            name.wire[name.size++] = static_cast<char>(
-                byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte);
-        }
-    }
-    return false;
-}
-
-struct Question {
-    DnsName name;
-    uint16_t type{0};
-    std::size_t end{0};
-};
-
-void log_query(EngineLog& log, const Question& question, const WINDIVERT_ADDRESS& address,
+void log_query(EngineLog& log, ProfileSet profiles, const Question& question, const WINDIVERT_ADDRESS& address,
                Bytes packet, std::size_t udp_offset, std::string_view action) noexcept {
-    if (!log.enabled()) {
+    if (!log.enabled() || !domain_in_profiles(question.name.view(), profiles)) {
         return;
     }
     try {
@@ -164,62 +91,6 @@ void log_query(EngineLog& log, const Question& question, const WINDIVERT_ADDRESS
     }
 }
 
-bool read_question(Bytes message, Question& question, bool compress) noexcept {
-    std::size_t cursor = kHeaderSize;
-    if (!read_name(message, cursor, question.name, compress) ||
-        message.size() - cursor < kQuestionTailSize) {
-        return false;
-    }
-    question.type = read_u16(message.data() + cursor);
-    question.end = cursor + kQuestionTailSize;
-    return question.type != 0 && read_u16(message.data() + cursor + 2) == kClassIn;
-}
-
-struct Record {
-    DnsName owner;
-    uint16_t type{0};
-    uint16_t rr_class{0};
-    uint32_t ttl{0};
-    std::size_t data_offset{0};
-    std::size_t data_size{0};
-};
-
-bool read_record(Bytes message, std::size_t& cursor, Record& record, bool compress) noexcept {
-    if (!read_name(message, cursor, record.owner, compress) || message.size() - cursor < 10) {
-        return false;
-    }
-    const uint8_t* header = message.data() + cursor;
-    record.type = read_u16(header);
-    record.rr_class = read_u16(header + 2);
-    record.ttl = read_u32(header + 4);
-    record.data_size = read_u16(header + 8);
-    record.data_offset = cursor + 10;
-    if (message.size() - record.data_offset < record.data_size) {
-        return false;
-    }
-    cursor = record.data_offset + record.data_size;
-    return true;
-}
-
-bool valid_opt(const Record& record, Bytes message) noexcept {
-    // EDNS(0) with zero extended RCODE and no reserved flags.
-    if (record.owner.size != 1 || (record.ttl & ~0x8000u) != 0) {
-        return false;
-    }
-    auto options = message.subspan(record.data_offset, record.data_size);
-    while (!options.empty()) {
-        if (options.size() < 4) {
-            return false;
-        }
-        const std::size_t size = read_u16(options.data() + 2);
-        if (size > options.size() - 4) {
-            return false;
-        }
-        options = options.subspan(4 + size);
-    }
-    return true;
-}
-
 bool parse_query(Bytes message, Question& question) noexcept {
     constexpr uint16_t kAllowedFlags = kRd | 0x0020 | 0x0010; // RD, AD, CD
     if (message.size() < kHeaderSize || (read_u16(message.data() + 2) & ~kAllowedFlags) != 0 ||
@@ -238,7 +109,10 @@ bool parse_query(Bytes message, Question& question) noexcept {
            opt.type == kTypeOpt && valid_opt(opt, message) && cursor == message.size();
 }
 
-constexpr std::optional<std::size_t> find_udp_header(Bytes packet) noexcept {
+enum class DnsPort { Source, Destination };
+
+constexpr std::optional<std::size_t> find_udp_header(
+    Bytes packet, DnsPort port = DnsPort::Destination) noexcept {
     if (packet.empty()) {
         return std::nullopt;
     }
@@ -250,8 +124,9 @@ constexpr std::optional<std::size_t> find_udp_header(Bytes packet) noexcept {
         }
         offset = kIpv6HeaderSize;
         uint8_t next = packet[6];
+        unsigned extensions = 0;
         while (next != static_cast<uint8_t>(Protocol::Udp)) {
-            if (packet.size() - offset < 8) {
+            if (++extensions > 16 || packet.size() - offset < 8) {
                 return std::nullopt;
             }
             if (next == 44) {
@@ -287,11 +162,17 @@ constexpr std::optional<std::size_t> find_udp_header(Bytes packet) noexcept {
         }
     }
 
-    if (packet.size() - offset < kUdpHeaderSize || read_u16(packet.data() + offset + 2) != 53 ||
+    const std::size_t port_offset = port == DnsPort::Source ? 0 : 2;
+    if (packet.size() - offset < kUdpHeaderSize ||
+        read_u16(packet.data() + offset + port_offset) != 53 ||
         read_u16(packet.data() + offset + 4) != packet.size() - offset) {
         return std::nullopt;
     }
     return offset;
+}
+
+constexpr std::optional<std::size_t> find_udp_header_src53(Bytes packet) noexcept {
+    return find_udp_header(packet, DnsPort::Source);
 }
 
 // Build-time regression checks for UDP/53 sent to fe80::1. Only an atomic
@@ -382,7 +263,8 @@ std::optional<AnswerSet> parse_doh_response(Bytes message, std::string_view expe
         answer.owner = record.owner.view();
         answer.ttl = record.ttl;
         if (record.type == kTypeA) {
-            if (record.data_size != answer.address.size()) {
+            if (record.data_size != answer.address.size() ||
+                is_block_ip(message.subspan(record.data_offset, record.data_size))) {
                 return std::nullopt;
             }
             std::memcpy(answer.address.data(), message.data() + record.data_offset, record.data_size);
@@ -462,6 +344,8 @@ bool has_dns_content_type(HINTERNET request, DWORD& error) noexcept {
 
 struct WorkItem {
     Question question;
+    // Outbound queries retain the whole datagram for fallback. Inbound replacements
+    // retain only the headers and question and must never be reinjected as-is.
     std::vector<uint8_t> packet;
     WINDIVERT_ADDRESS address{};
     std::size_t udp_offset{0};
@@ -570,8 +454,11 @@ bool send_response(EngineLog& log, Ipv6ScopeCache& scopes, const DnsFixer::SendP
 
     const auto udp_size = static_cast<uint16_t>(kUdpHeaderSize + question.end + count * kARecordSize);
     const auto packet_size = static_cast<uint32_t>(ip_size + udp_size);
-    write_u16(udp, read_u16(original.data() + udp_offset + 2));
-    write_u16(udp + 2, read_u16(original.data() + udp_offset));
+    // Outbound queries need a reversal. Captured replies already point at the client.
+    const bool reverse = original_address.Outbound != 0;
+    const uint8_t* ports = original.data() + udp_offset;
+    write_u16(udp, read_u16(ports + (reverse ? 2 : 0)));
+    write_u16(udp + 2, read_u16(ports + (reverse ? 0 : 2)));
     write_u16(udp + 4, udp_size);
 
     // Use a fresh IP header so source options and extension headers are not replayed backwards.
@@ -581,23 +468,24 @@ bool send_response(EngineLog& log, Ipv6ScopeCache& scopes, const DnsFixer::SendP
         write_u16(packet.data() + 4, udp_size);
         packet[6] = protocol;
         packet[7] = 64;
-        std::memcpy(packet.data() + 8, original.data() + 24, 16);
-        std::memcpy(packet.data() + 24, original.data() + 8, 16);
     } else {
         packet[0] = 0x45;
         write_u16(packet.data() + 2, static_cast<uint16_t>(packet_size));
         write_u16(packet.data() + 6, 0x4000); // IPv4 atomic datagram.
         packet[8] = 64;
         packet[9] = protocol;
-        std::memcpy(packet.data() + 12, original.data() + 16, 4);
-        std::memcpy(packet.data() + 16, original.data() + 12, 4);
     }
+    const std::size_t src = ipv6 ? 8 : 12;
+    const std::size_t dst = ipv6 ? 24 : 16;
+    const std::size_t address_size = ipv6 ? 16 : 4;
+    std::memcpy(packet.data() + src, original.data() + (reverse ? dst : src), address_size);
+    std::memcpy(packet.data() + dst, original.data() + (reverse ? src : dst), address_size);
 
     WINDIVERT_ADDRESS inbound = original_address;
     inbound.Outbound = 0;
     inbound.Impostor = 0; // This is a newly synthesized reply.
-    if (ipv6 && inbound.Network.IfIdx == 0 && original[24] == 0xfe && (original[25] & 0xc0) == 0x80) {
-        const DWORD error = scopes.find(original.data() + 8, inbound.Network.IfIdx);
+    if (ipv6 && inbound.Network.IfIdx == 0 && packet[src] == 0xfe && (packet[src + 1] & 0xc0) == 0x80) {
+        const DWORD error = scopes.find(packet.data() + dst, inbound.Network.IfIdx);
         if (error != NO_ERROR) {
             log.write("dns reply scope_error={} if_idx=0", error);
             return false;
@@ -773,17 +661,28 @@ struct DnsFixer::State {
                 queue.pop_front();
             }
 
+            const bool replacing_poison = !item.address.Outbound;
             std::string_view action = "passthrough";
             try {
                 if (should_resolve(item.deadline)) {
                     bool cached = false;
-                    const auto answers = get_answers(item, session, cached);
+                    // Non-A replacements are NODATA and never use the A cache or DoH.
+                    std::optional<AnswerSet> answers = AnswerSet{};
+                    if (item.question.type == kTypeA) {
+                        answers = get_answers(item, session, cached);
+                    }
                     if (answers && should_resolve(item.deadline) &&
                         send_response(log, scopes, send_packet, item.packet, item.address,
                                       item.udp_offset, item.question, *answers)) {
-                        queries_fixed.fetch_add(1, std::memory_order_relaxed);
-                        log_query(log, item.question, item.address, item.packet, item.udp_offset,
-                                  cached ? "cached" : "answered");
+                        if (replacing_poison) {
+                            poison_replaced.fetch_add(1, std::memory_order_relaxed);
+                            action = "poison-replaced";
+                        } else {
+                            queries_fixed.fetch_add(1, std::memory_order_relaxed);
+                            action = cached ? "cached" : "answered";
+                        }
+                        log_query(log, enabled_profiles, item.question, item.address, item.packet,
+                                  item.udp_offset, action);
                         continue;
                     }
                     if (!answers && active()) {
@@ -791,17 +690,21 @@ struct DnsFixer::State {
                     }
                 }
             } catch (const std::bad_alloc&) {
-                // The original datagram is still available for reinjection.
+                // Only outbound queries have an original datagram to fall back to.
+            }
+            if (replacing_poison) {
+                // Includes resolution/injection failure, expiry, disable and shutdown.
+                continue;
             }
             const bool sent =
                 send_packet(item.packet.data(), static_cast<uint32_t>(item.packet.size()), &item.address);
             const DWORD send_error = sent ? ERROR_SUCCESS : GetLastError();
-            // Only queries matching an enabled profile reach the queue.
             if (enabled.load(std::memory_order_acquire)) {
                 if (sent) {
-                    log_query(log, item.question, item.address, item.packet, item.udp_offset, action);
+                    log_query(log, enabled_profiles, item.question, item.address, item.packet,
+                              item.udp_offset, action);
                 } else {
-                    log_query(log, item.question, item.address, item.packet, item.udp_offset,
+                    log_query(log, enabled_profiles, item.question, item.address, item.packet, item.udp_offset,
                               action == "doh-fail" ? "doh-fail-dropped" : "dropped");
                     log.write("dns reinject_failed win32_error={} if_idx={}", send_error,
                               item.address.Network.IfIdx);
@@ -818,6 +721,7 @@ struct DnsFixer::State {
     std::atomic<uint64_t> queries_fixed{0};
     std::atomic<uint64_t> doh_failures{0};
     std::atomic<uint64_t> cache_hits{0};
+    std::atomic<uint64_t> poison_replaced{0};
     std::atomic<uint64_t> non_target_queries{0};
     Ipv6ScopeCache scopes;
 
@@ -855,12 +759,13 @@ void DnsFixer::stop() {
     state_->cache.clear();
     if (was_running && state_->enabled.load(std::memory_order_acquire)) {
         state_->log.write("dns summary queries_seen={} queries_fixed={} non_target_passthrough={} "
-                          "doh_failures={} cache_hits={}",
+                          "doh_failures={} cache_hits={} dns_poison_replaced={}",
                           state_->queries_seen.load(std::memory_order_relaxed),
                           state_->queries_fixed.load(std::memory_order_relaxed),
                           state_->non_target_queries.load(std::memory_order_relaxed),
                           state_->doh_failures.load(std::memory_order_relaxed),
-                          state_->cache_hits.load(std::memory_order_relaxed));
+                          state_->cache_hits.load(std::memory_order_relaxed),
+                          state_->poison_replaced.load(std::memory_order_relaxed));
     }
 }
 
@@ -893,7 +798,8 @@ bool DnsFixer::try_handle(const uint8_t* packet, uint32_t packet_len,
     // The caller reinjects the original on a false result.
     const auto passthrough = [&]() {
         if (state_->active()) {
-            log_query(state_->log, question, address, original, *offset, "passthrough");
+            log_query(state_->log, state_->enabled_profiles, question, address, original,
+                      *offset, "passthrough");
         }
         return false;
     };
@@ -902,7 +808,8 @@ bool DnsFixer::try_handle(const uint8_t* packet, uint32_t packet_len,
         if (state_->active() && send_response(state_->log, state_->scopes, state_->send_packet, original,
                                               address, *offset, question, AnswerSet{})) {
             state_->queries_fixed.fetch_add(1, std::memory_order_relaxed);
-            log_query(state_->log, question, address, original, *offset, "answered");
+            log_query(state_->log, state_->enabled_profiles, question, address, original,
+                      *offset, "answered");
             return true;
         }
         return passthrough();
@@ -922,11 +829,59 @@ bool DnsFixer::try_handle(const uint8_t* packet, uint32_t packet_len,
     return true;
 }
 
+bool DnsFixer::try_handle_response(const uint8_t* packet, uint32_t packet_len,
+                                  const void* windivert_addr) noexcept {
+    if (!state_->active() || !packet || !windivert_addr) {
+        return false;
+    }
+    const auto& address = *static_cast<const WINDIVERT_ADDRESS*>(windivert_addr);
+    if (address.Outbound || address.Loopback) {
+        return false;
+    }
+    const Bytes original(packet, packet_len);
+    const auto offset = find_udp_header_src53(original);
+    if (!offset) {
+        return false;
+    }
+    const auto dns = original.subspan(*offset + kUdpHeaderSize);
+    Question question;
+    if (response_is_poisoned(dns) != PoisonVerdict::Poisoned ||
+        !read_question(dns, question, false) || !state_->active()) {
+        return false;
+    }
+
+    // Never wait for the worker on the packet thread. A confirmed block reply
+    // must still be consumed if the queue is busy, full or out of memory.
+    try {
+        const auto prefix = original.first(*offset + kUdpHeaderSize + question.end);
+        WorkItem item{question, {prefix.begin(), prefix.end()}, address,
+                      *offset, SteadyClock::now() + kQueryTimeout};
+        std::unique_lock lock(state_->queue_mutex, std::try_to_lock);
+        if (!state_->active()) {
+            return false;
+        }
+        if (!lock || state_->queue.size() >= kMaxQueue) {
+            return true;
+        }
+        if (question.type == kTypeA) {
+            state_->queue.push_back(std::move(item));
+        } else {
+            // Give local NODATA replies priority over queued network requests.
+            state_->queue.push_front(std::move(item));
+        }
+    } catch (const std::bad_alloc&) {
+        return true;
+    }
+    state_->ready.notify_one();
+    return true;
+}
+
 void DnsFixer::populate_stats(EngineStatsSnapshot& stats) const noexcept {
     stats.dns_queries_seen = state_->queries_seen.load(std::memory_order_relaxed);
     stats.dns_queries_fixed = state_->queries_fixed.load(std::memory_order_relaxed);
     stats.dns_doh_failures = state_->doh_failures.load(std::memory_order_relaxed);
     stats.dns_cache_hits = state_->cache_hits.load(std::memory_order_relaxed);
+    stats.dns_poison_replaced = state_->poison_replaced.load(std::memory_order_relaxed);
 }
 
 } // namespace discorddpi

@@ -159,7 +159,12 @@ std::string WinDivertManager::build_network_filter() const {
             "((ipv6.NextHdr == 44 and packet[42] == 0 and packet[43] == 0) or "
             "((ipv6.NextHdr == 0 or ipv6.NextHdr == 60) and packet[41] == 0)))))";
     }
-    return ip_clause + "outbound and !loopback and (" + candidates + ")";
+    const std::string outbound = "outbound and !loopback and (" + candidates + ")";
+    if (config_.dns_fix) {
+        return ip_clause + "((" + outbound +
+               ") or (inbound and !loopback and udp and udp.SrcPort == 53))";
+    }
+    return ip_clause + outbound;
 }
 
 EngineStartResult WinDivertManager::start() {
@@ -489,6 +494,13 @@ void WinDivertManager::network_thread_loop() {
 
         // DNS can originate from the shared Windows resolver. Read the IP/UDP
         // headers directly before requiring a WinDivert TCP/UDP five-tuple.
+        if (is_active_dpi && !addr.Outbound) {
+            // Only the DNS response clause admits inbound traffic in active mode.
+            if (!dns_fixer_.try_handle_response(buffer.data(), recv_len, &addr)) {
+                reinject_unchanged(buffer.data(), recv_len, &addr);
+            }
+            continue;
+        }
         if (is_active_dpi && addr.Outbound &&
             dns_fixer_.try_handle(buffer.data(), recv_len, &addr)) {
             continue;

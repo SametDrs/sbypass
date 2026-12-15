@@ -30,6 +30,12 @@ public:
         uint32_t packet_len,
         const void* windivert_addr) noexcept;
 
+    // A true result consumes a confirmed poisoned reply, even if replacement fails.
+    [[nodiscard]] bool try_handle_response(
+        const uint8_t* packet,
+        uint32_t packet_len,
+        const void* windivert_addr) noexcept;
+
     void populate_stats(EngineStatsSnapshot& stats) const noexcept;
 
 private:
