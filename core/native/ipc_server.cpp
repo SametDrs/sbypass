@@ -344,6 +344,7 @@ std::string serialize_status_json(const IpcStatusPayload& p) {
         << ",\"dns_doh_failures\":" << s.dns_doh_failures
         << ",\"dns_cache_hits\":" << s.dns_cache_hits
         << ",\"dns_poison_replaced\":" << s.dns_poison_replaced
+        << ",\"dns_poison_dropped\":" << s.dns_poison_dropped
         << ",\"bytes_discord_out\":" << s.bytes_discord_out
         << ",\"bytes_discord_in\":" << s.bytes_discord_in
         << ",\"pending_enqueued\":" << s.pending_enqueued

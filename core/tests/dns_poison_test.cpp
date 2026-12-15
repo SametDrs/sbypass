@@ -4,13 +4,13 @@
 #include "windivert.h"
 
 #include "sdpi/dns_poison.hpp"
+#include "sdpi/dns_work_queues.hpp"
 #include "sdpi/windivert_manager.hpp"
 #include "test_support.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <initializer_list>
-#include <semaphore>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -56,6 +56,44 @@ void test_clean_answers() {
     message[11] = 1;
     append_record(message, 1, {195, 175, 254, 2}); // Additional, not an answer.
     CHECK(response_is_poisoned(message) == PoisonVerdict::Clean);
+}
+
+void test_dns_padding() {
+    auto message = response(1);
+    append_record(message, 1, {195, 175, 254, 2});
+    const auto last_address_byte = message.size() - 1;
+    message.insert(message.end(), {0, 0xff, 0xc0, 0});
+    CHECK(response_is_poisoned(message) == PoisonVerdict::Poisoned);
+    message[last_address_byte] = 3;
+    CHECK(response_is_poisoned(message) == PoisonVerdict::Clean);
+    message[11] = 1; // A declared additional record must still parse.
+    CHECK(response_is_poisoned(message) == PoisonVerdict::Unparseable);
+}
+
+void test_dns_work_queues() {
+    using detail::DnsQueue;
+    detail::DnsWorkQueues<int> queues;
+    CHECK(!queues.next());
+    for (int i = 0; i < 64; ++i) {
+        CHECK(queues.try_push(DnsQueue::Poison, 1000 + i));
+    }
+    CHECK(!queues.try_push(DnsQueue::Poison, 1064));
+    CHECK(queues.next() == DnsQueue::Poison);
+    for (int i = 0; i < 256; ++i) {
+        CHECK(queues.try_push(DnsQueue::Outbound, int{i}));
+    }
+    CHECK(!queues.try_push(DnsQueue::Outbound, 256));
+    for (int i = 0; i < 256; ++i) {
+        CHECK(queues.next() == DnsQueue::Outbound);
+        CHECK(queues.pop() == i);
+    }
+    CHECK(queues.next() == DnsQueue::Poison);
+    CHECK(queues.pop() == 1000);
+    CHECK(queues.try_push(DnsQueue::Outbound, 257));
+    CHECK(queues.next() == DnsQueue::Outbound);
+    CHECK(queues.discard_poison() == 63);
+    CHECK(queues.pop() == 257);
+    CHECK(!queues.next());
 }
 
 void test_truncated_and_malformed_responses() {
@@ -137,7 +175,7 @@ void test_inbound_filter() {
     config.mode = NetworkMode::ActiveDpi;
     config.process_config.discover_all_user_profiles = false;
     config.process_config.install_roots.clear();
-    const auto matches = [&](bool ipv6, bool loopback) {
+    const auto matches = [&](bool ipv6, bool loopback, bool impostor = false) {
         const auto filter = WinDivertManager(config).build_network_filter();
         std::string error;
         CHECK(WinDivertManager::validate_filter_syntax(filter, error));
@@ -145,17 +183,21 @@ void test_inbound_filter() {
         WINDIVERT_ADDRESS addr{};
         addr.IPv6 = ipv6;
         addr.Loopback = loopback;
+        addr.Impostor = impostor;
         return WinDivertHelperEvalFilter(filter.c_str(), packet.data(),
                                          static_cast<UINT>(packet.size()), &addr) != FALSE;
     };
     CHECK(matches(false, false));
     CHECK(matches(true, false));
     CHECK(!matches(false, true));
+    CHECK(!matches(false, false, true));
+    CHECK(!matches(true, false, true));
+    config.dns_fix = false;
+    CHECK(matches(false, false));
+    CHECK(matches(true, false));
     config.enable_ipv6 = false;
     CHECK(matches(false, false));
     CHECK(!matches(true, false));
-    config.dns_fix = false;
-    CHECK(!matches(false, false));
     config.dns_fix = true;
     config.mode = NetworkMode::ObserveDivert;
     CHECK(!matches(false, false));
@@ -175,7 +217,7 @@ void check_inbound_replacement(bool ipv6, bool send_ok) {
     addr.Impostor = 1;
     Message reply;
     WINDIVERT_ADDRESS injected{};
-    std::counting_semaphore<> sent{0};
+    std::thread::id sender;
     unsigned attempts = 0;
     EngineLog log(std::filesystem::path{});
     DnsFixer fixer(false, log, profile_bit(Profile::Discord));
@@ -183,7 +225,7 @@ void check_inbound_replacement(bool ipv6, bool send_ok) {
         ++attempts;
         reply.assign(bytes, bytes + length);
         injected = *static_cast<const WINDIVERT_ADDRESS*>(address);
-        sent.release();
+        sender = std::this_thread::get_id();
         return send_ok;
     });
     CHECK(!fixer.try_handle_response(packet.data(), size, &addr));
@@ -199,12 +241,14 @@ void check_inbound_replacement(bool ipv6, bool send_ok) {
     packet.back() = 3;
     CHECK(!fixer.try_handle_response(packet.data(), size - 1, &addr));
     CHECK(fixer.try_handle_response(packet.data(), size, &addr));
-    CHECK(sent.try_acquire_for(std::chrono::seconds(2)));
     fixer.stop();
+    CHECK(sender == std::this_thread::get_id());
 
     EngineStatsSnapshot stats{};
     fixer.populate_stats(stats);
     CHECK(stats.dns_poison_replaced == (send_ok ? 1u : 0u));
+    CHECK(stats.dns_poison_dropped == (send_ok ? 0u : 1u));
+    CHECK(stats.dns_doh_failures == 0);
     CHECK(stats.dns_queries_fixed == 0);
     CHECK(attempts == 1); // An injection failure must not release the original.
     CHECK(packet == original);
@@ -230,6 +274,47 @@ void test_inbound_replacement() {
     check_inbound_replacement(false, true);
     check_inbound_replacement(true, true);
     check_inbound_replacement(false, false);
+}
+
+void test_inbound_udp_padding() {
+    // A block IP in a non-A response must produce immediate NODATA even
+    // when IP options precede UDP and padding follows it.
+    auto message = response(65);
+    append_record(message, 1, {195, 175, 254, 2});
+    for (bool ipv6 : {false, true}) {
+        auto packet = datagram(message, ipv6, true);
+        const std::size_t udp = ipv6 ? 48 : 24;
+        const auto length = packet[udp + 5];
+        packet.insert(packet.end(), {0xaa, 0xbb, 0xcc});
+        packet[ipv6 ? 5 : 3] += 3;
+        const auto size = static_cast<uint32_t>(packet.size());
+        WINDIVERT_ADDRESS addr{};
+        addr.IPv6 = ipv6;
+        Message reply;
+        EngineLog log(std::filesystem::path{});
+        DnsFixer fixer(true, log, profile_bit(Profile::Discord));
+        fixer.start([&](const uint8_t* bytes, uint32_t count, const void*) {
+            reply.assign(bytes, bytes + count);
+            return true;
+        });
+        packet[udp + 5] = 7; // Shorter than a UDP header.
+        CHECK(!fixer.try_handle_response(packet.data(), size, &addr));
+        packet[udp + 5] = length + 4; // Longer than the IP payload.
+        CHECK(!fixer.try_handle_response(packet.data(), size, &addr));
+        packet[udp + 5] = length - 1; // Last RDATA byte lies outside UDP.
+        CHECK(!fixer.try_handle_response(packet.data(), size, &addr));
+        packet[udp + 5] = length;
+        CHECK(fixer.try_handle_response(packet.data(), size, &addr));
+        fixer.stop();
+        const auto expected = response(65, 0);
+        const std::size_t dns_offset = (ipv6 ? 40 : 20) + 8;
+        CHECK(reply.size() == dns_offset + expected.size() &&
+              std::equal(expected.begin(), expected.end(), reply.begin() + dns_offset));
+        EngineStatsSnapshot stats{};
+        fixer.populate_stats(stats);
+        CHECK(stats.dns_poison_replaced == 1);
+        CHECK(stats.dns_poison_dropped == 0);
+    }
 }
 
 void test_outbound_reply_direction() {
@@ -269,11 +354,14 @@ struct Registrar {
         sbypass_test::register_test("poisoned_aaaa", &test_poisoned_aaaa);
         sbypass_test::register_test("poisoned_a_after_cname", &test_poisoned_a_after_cname);
         sbypass_test::register_test("clean_answers", &test_clean_answers);
+        sbypass_test::register_test("dns_padding", &test_dns_padding);
+        sbypass_test::register_test("dns_work_queues", &test_dns_work_queues);
         sbypass_test::register_test("truncated_and_malformed_responses", &test_truncated_and_malformed_responses);
         sbypass_test::register_test("compression_loops", &test_compression_loops);
         sbypass_test::register_test("compressed_glue", &test_compressed_glue);
         sbypass_test::register_test("inbound_filter", &test_inbound_filter);
         sbypass_test::register_test("inbound_replacement", &test_inbound_replacement);
+        sbypass_test::register_test("inbound_udp_padding", &test_inbound_udp_padding);
         sbypass_test::register_test("outbound_reply_direction", &test_outbound_reply_direction);
     }
 };

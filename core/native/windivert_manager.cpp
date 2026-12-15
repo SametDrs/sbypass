@@ -160,11 +160,9 @@ std::string WinDivertManager::build_network_filter() const {
             "((ipv6.NextHdr == 0 or ipv6.NextHdr == 60) and packet[41] == 0)))))";
     }
     const std::string outbound = "outbound and !loopback and (" + candidates + ")";
-    if (config_.dns_fix) {
-        return ip_clause + "((" + outbound +
-               ") or (inbound and !loopback and udp and udp.SrcPort == 53))";
-    }
-    return ip_clause + outbound;
+    // The active handle stays open across IPC changes to dns_fix.
+    return ip_clause + "((" + outbound +
+           ") or (inbound and !loopback and !impostor and udp and udp.SrcPort == 53))";
 }
 
 EngineStartResult WinDivertManager::start() {
@@ -496,7 +494,8 @@ void WinDivertManager::network_thread_loop() {
         // headers directly before requiring a WinDivert TCP/UDP five-tuple.
         if (is_active_dpi && !addr.Outbound) {
             // Only the DNS response clause admits inbound traffic in active mode.
-            if (!dns_fixer_.try_handle_response(buffer.data(), recv_len, &addr)) {
+            if (!dns_fixer_.enabled() ||
+                !dns_fixer_.try_handle_response(buffer.data(), recv_len, &addr)) {
                 reinject_unchanged(buffer.data(), recv_len, &addr);
             }
             continue;

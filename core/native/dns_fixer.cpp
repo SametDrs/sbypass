@@ -14,6 +14,7 @@
 
 #include "sdpi/dns_fixer.hpp"
 #include "sdpi/dns_poison.hpp"
+#include "sdpi/dns_work_queues.hpp"
 #include "sdpi/engine_log.hpp"
 #include "sdpi/types.hpp"
 
@@ -22,7 +23,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -37,6 +37,7 @@ namespace discorddpi {
 namespace {
 
 using namespace dns_wire;
+using detail::DnsQueue;
 using InternetHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 
 constexpr std::size_t kUdpHeaderSize = 8;
@@ -45,7 +46,6 @@ constexpr std::size_t kIpv6HeaderSize = 40;
 constexpr std::size_t kMaxDnsResponse = 512;
 constexpr std::size_t kARecordSize = 16;
 constexpr std::size_t kMaxAnswers = (kMaxDnsResponse - kHeaderSize - 5) / kARecordSize;
-constexpr std::size_t kMaxQueue = 256;
 constexpr std::size_t kMaxCacheEntries = 1024;
 constexpr std::size_t kMaxDohBody = 65535;
 constexpr int kDohIoTimeoutMs = 1200;
@@ -163,9 +163,14 @@ constexpr std::optional<std::size_t> find_udp_header(
     }
 
     const std::size_t port_offset = port == DnsPort::Source ? 0 : 2;
-    if (packet.size() - offset < kUdpHeaderSize ||
-        read_u16(packet.data() + offset + port_offset) != 53 ||
-        read_u16(packet.data() + offset + 4) != packet.size() - offset) {
+    const auto udp = packet.subspan(offset);
+    if (udp.size() < kUdpHeaderSize || read_u16(udp.data() + port_offset) != 53) {
+        return std::nullopt;
+    }
+    // Inbound IP payloads may be padded. Keep outbound query validation strict.
+    const auto length = read_u16(udp.data() + 4);
+    if (length < kUdpHeaderSize || length > udp.size() ||
+        (port == DnsPort::Destination && length != udp.size())) {
         return std::nullopt;
     }
     return offset;
@@ -356,6 +361,8 @@ struct CacheEntry {
     AnswerSet answers;
     TimePoint expires_at;
 };
+
+using AnswerCache = std::unordered_map<std::string, CacheEntry>;
 
 // A raw IPv6 packet has no ScopeId field. Windows scopes inbound link-local
 // addresses by the injection interface. Only recover a missing index if unique.
@@ -607,7 +614,8 @@ struct DnsFixer::State {
         return std::nullopt;
     }
 
-    std::optional<AnswerSet> get_answers(const WorkItem& item, InternetHandle& session, bool& cache_hit) {
+    std::optional<AnswerSet> get_answers(const WorkItem& item, InternetHandle& session,
+                                         AnswerCache& cache, bool& cache_hit) {
         std::string name(item.question.name.view());
         const auto now = SteadyClock::now();
         const auto cached = cache.find(name);
@@ -647,30 +655,45 @@ struct DnsFixer::State {
         return answers;
     }
 
-    void worker_loop() {
+    bool enqueue(DnsQueue kind, WorkItem&& item) {
+        {
+            std::lock_guard lock(queue_mutex);
+            if (!active() || !queues.try_push(kind, std::move(item))) {
+                return false;
+            }
+        }
+        (kind == DnsQueue::Outbound ? outbound_ready : poison_ready).notify_one();
+        return true;
+    }
+
+    void worker_loop(DnsQueue kind) {
+        // WinHTTP is synchronous. Reserve a worker, session and cache for outbound
+        // queries so even an in-flight poison lookup cannot block or evict them.
+        const bool replacing_poison = kind == DnsQueue::Poison;
+        auto& ready = replacing_poison ? poison_ready : outbound_ready;
         InternetHandle session(nullptr, WinHttpCloseHandle);
+        AnswerCache cache;
         for (;;) {
             WorkItem item;
             {
                 std::unique_lock lock(queue_mutex);
-                ready.wait(lock, [this] { return stopping.load(std::memory_order_acquire) || !queue.empty(); });
-                if (queue.empty()) {
+                ready.wait(lock, [this, kind] {
+                    return stopping.load(std::memory_order_acquire) || queues.next() == kind;
+                });
+                if (queues.next() != kind) {
                     return;
                 }
-                item = std::move(queue.front());
-                queue.pop_front();
+                item = queues.pop();
+                if (!replacing_poison && queues.next() == DnsQueue::Poison) {
+                    poison_ready.notify_one();
+                }
             }
 
-            const bool replacing_poison = !item.address.Outbound;
             std::string_view action = "passthrough";
             try {
                 if (should_resolve(item.deadline)) {
                     bool cached = false;
-                    // Non-A replacements are NODATA and never use the A cache or DoH.
-                    std::optional<AnswerSet> answers = AnswerSet{};
-                    if (item.question.type == kTypeA) {
-                        answers = get_answers(item, session, cached);
-                    }
+                    const auto answers = get_answers(item, session, cache, cached);
                     if (answers && should_resolve(item.deadline) &&
                         send_response(log, scopes, send_packet, item.packet, item.address,
                                       item.udp_offset, item.question, *answers)) {
@@ -694,6 +717,7 @@ struct DnsFixer::State {
             }
             if (replacing_poison) {
                 // Includes resolution/injection failure, expiry, disable and shutdown.
+                poison_dropped.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             const bool sent =
@@ -722,15 +746,17 @@ struct DnsFixer::State {
     std::atomic<uint64_t> doh_failures{0};
     std::atomic<uint64_t> cache_hits{0};
     std::atomic<uint64_t> poison_replaced{0};
+    std::atomic<uint64_t> poison_dropped{0};
     std::atomic<uint64_t> non_target_queries{0};
     Ipv6ScopeCache scopes;
 
     std::mutex queue_mutex;
-    std::condition_variable ready;
-    std::deque<WorkItem> queue;
-    std::unordered_map<std::string, CacheEntry> cache; // Owned by the worker while running.
+    std::condition_variable outbound_ready;
+    std::condition_variable poison_ready;
+    detail::DnsWorkQueues<WorkItem> queues;
     SendPacket send_packet;
-    std::thread worker;
+    std::thread outbound_worker;
+    std::thread poison_worker;
 };
 
 DnsFixer::DnsFixer(bool enabled, EngineLog& log, ProfileSet enabled_profiles)
@@ -743,29 +769,40 @@ DnsFixer::~DnsFixer() {
 void DnsFixer::start(SendPacket send_packet) {
     state_->send_packet = std::move(send_packet);
     state_->stopping.store(false, std::memory_order_release);
-    state_->worker = std::thread(&State::worker_loop, state_.get());
+    try {
+        state_->outbound_worker = std::thread(&State::worker_loop, state_.get(), DnsQueue::Outbound);
+        state_->poison_worker = std::thread(&State::worker_loop, state_.get(), DnsQueue::Poison);
+    } catch (...) {
+        stop();
+        throw;
+    }
 }
 
 void DnsFixer::stop() {
     {
         std::lock_guard lock(state_->queue_mutex);
         state_->stopping.store(true, std::memory_order_release);
+        state_->poison_dropped.fetch_add(state_->queues.discard_poison(), std::memory_order_relaxed);
     }
-    state_->ready.notify_one();
-    const bool was_running = state_->worker.joinable();
+    state_->outbound_ready.notify_one();
+    state_->poison_ready.notify_one();
+    const bool was_running = state_->outbound_worker.joinable();
     if (was_running) {
-        state_->worker.join();
+        state_->outbound_worker.join();
     }
-    state_->cache.clear();
+    if (state_->poison_worker.joinable()) {
+        state_->poison_worker.join();
+    }
     if (was_running && state_->enabled.load(std::memory_order_acquire)) {
         state_->log.write("dns summary queries_seen={} queries_fixed={} non_target_passthrough={} "
-                          "doh_failures={} cache_hits={} dns_poison_replaced={}",
+                          "doh_failures={} cache_hits={} dns_poison_replaced={} dns_poison_dropped={}",
                           state_->queries_seen.load(std::memory_order_relaxed),
                           state_->queries_fixed.load(std::memory_order_relaxed),
                           state_->non_target_queries.load(std::memory_order_relaxed),
                           state_->doh_failures.load(std::memory_order_relaxed),
                           state_->cache_hits.load(std::memory_order_relaxed),
-                          state_->poison_replaced.load(std::memory_order_relaxed));
+                          state_->poison_replaced.load(std::memory_order_relaxed),
+                          state_->poison_dropped.load(std::memory_order_relaxed));
     }
 }
 
@@ -816,17 +853,15 @@ bool DnsFixer::try_handle(const uint8_t* packet, uint32_t packet_len,
     }
 
     try {
-        std::lock_guard lock(state_->queue_mutex);
-        if (!state_->active() || state_->queue.size() >= kMaxQueue) {
-            return passthrough();
+        if (state_->enqueue(DnsQueue::Outbound, WorkItem{
+                question, {original.begin(), original.end()}, address,
+                *offset, SteadyClock::now() + kQueryTimeout})) {
+            return true;
         }
-        state_->queue.push_back(WorkItem{question, {original.begin(), original.end()}, address,
-                                         *offset, SteadyClock::now() + kQueryTimeout});
     } catch (const std::bad_alloc&) {
-        return passthrough();
+        // Let the caller reinject the original query.
     }
-    state_->ready.notify_one();
-    return true;
+    return passthrough();
 }
 
 bool DnsFixer::try_handle_response(const uint8_t* packet, uint32_t packet_len,
@@ -843,36 +878,36 @@ bool DnsFixer::try_handle_response(const uint8_t* packet, uint32_t packet_len,
     if (!offset) {
         return false;
     }
-    const auto dns = original.subspan(*offset + kUdpHeaderSize);
+    const auto udp = original.subspan(*offset);
+    const auto dns = udp.first(read_u16(udp.data() + 4)).subspan(kUdpHeaderSize);
     Question question;
     if (response_is_poisoned(dns) != PoisonVerdict::Poisoned ||
         !read_question(dns, question, false) || !state_->active()) {
         return false;
     }
 
-    // Never wait for the worker on the packet thread. A confirmed block reply
-    // must still be consumed if the queue is busy, full or out of memory.
     try {
-        const auto prefix = original.first(*offset + kUdpHeaderSize + question.end);
-        WorkItem item{question, {prefix.begin(), prefix.end()}, address,
-                      *offset, SteadyClock::now() + kQueryTimeout};
-        std::unique_lock lock(state_->queue_mutex, std::try_to_lock);
-        if (!state_->active()) {
-            return false;
-        }
-        if (!lock || state_->queue.size() >= kMaxQueue) {
-            return true;
-        }
-        if (question.type == kTypeA) {
-            state_->queue.push_back(std::move(item));
+        if (question.type != kTypeA) {
+            // Local NODATA needs neither a resolver nor a queue slot.
+            if (send_response(state_->log, state_->scopes, state_->send_packet, original,
+                              address, *offset, question, AnswerSet{})) {
+                state_->poison_replaced.fetch_add(1, std::memory_order_relaxed);
+                log_query(state_->log, state_->enabled_profiles, question, address, original,
+                          *offset, "poison-replaced");
+                return true;
+            }
         } else {
-            // Give local NODATA replies priority over queued network requests.
-            state_->queue.push_front(std::move(item));
+            const auto prefix = original.first(*offset + kUdpHeaderSize + question.end);
+            if (state_->enqueue(DnsQueue::Poison, WorkItem{
+                    question, {prefix.begin(), prefix.end()}, address,
+                    *offset, SteadyClock::now() + kQueryTimeout})) {
+                return true;
+            }
         }
     } catch (const std::bad_alloc&) {
-        return true;
+        // Never reinject the original poisoned answer on allocation failure.
     }
-    state_->ready.notify_one();
+    state_->poison_dropped.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -882,6 +917,7 @@ void DnsFixer::populate_stats(EngineStatsSnapshot& stats) const noexcept {
     stats.dns_doh_failures = state_->doh_failures.load(std::memory_order_relaxed);
     stats.dns_cache_hits = state_->cache_hits.load(std::memory_order_relaxed);
     stats.dns_poison_replaced = state_->poison_replaced.load(std::memory_order_relaxed);
+    stats.dns_poison_dropped = state_->poison_dropped.load(std::memory_order_relaxed);
 }
 
 } // namespace discorddpi

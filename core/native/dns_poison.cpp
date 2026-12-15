@@ -200,10 +200,7 @@ PoisonVerdict response_is_poisoned(std::span<const uint8_t> dns_message) noexcep
             }
         }
     }
-    // Even after a match, malformed trailing records must leave the packet untouched.
-    if (cursor != dns_message.size()) {
-        return PoisonVerdict::Unparseable;
-    }
+    // All declared records were validated. Any remaining bytes are padding.
     return poisoned ? PoisonVerdict::Poisoned : PoisonVerdict::Clean;
 }
 
