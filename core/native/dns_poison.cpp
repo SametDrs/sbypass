@@ -204,4 +204,18 @@ PoisonVerdict response_is_poisoned(std::span<const uint8_t> dns_message) noexcep
     return poisoned ? PoisonVerdict::Poisoned : PoisonVerdict::Clean;
 }
 
+bool is_nxdomain_reply(
+    std::span<const uint8_t> dns_message,
+    std::string_view wire_name) noexcept {
+    using namespace dns_wire;
+    constexpr uint16_t kRcodeMask = 0x000f;
+    constexpr uint16_t kNxDomain = 3;
+    // Clean also means that the message is a complete, well-formed response.
+    Question question;
+    return response_is_poisoned(dns_message) == PoisonVerdict::Clean &&
+        (read_u16(dns_message.data() + 2) & kRcodeMask) == kNxDomain &&
+        read_question(dns_message, question, false) &&
+        question.type == kTypeA && question.name.view() == wire_name;
+}
+
 } // namespace discorddpi

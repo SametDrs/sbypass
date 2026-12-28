@@ -27,10 +27,10 @@ public:
 
     // Picks the next resolver for one query, or nullopt when the query should give up.
     // Order: the last working resolver, then list order. Resolvers in cooldown are
-    // skipped once another resolver has `responded` to this query (even without a
-    // usable answer); if none has, they are still tried after the healthy ones.
+    // skipped once another resolver has `answered` this query, even with NXDOMAIN; a
+    // server error is not an answer. Without one they are tried after the healthy ones.
     [[nodiscard]] std::optional<std::size_t> next(
-        const Tried& tried, bool responded, Clock::time_point now) const {
+        const Tried& tried, bool answered, Clock::time_point now) const {
         std::lock_guard lock(mutex_);
         std::optional<std::size_t> cooling;
         const auto consider = [&](std::size_t index) {
@@ -53,7 +53,7 @@ public:
                 return index;
             }
         }
-        return responded ? std::nullopt : cooling;
+        return answered ? std::nullopt : cooling;
     }
 
     void succeeded(std::size_t index) {

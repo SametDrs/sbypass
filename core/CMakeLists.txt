@@ -31,6 +31,7 @@ add_library(sdpi_core STATIC
     native/windivert_manager.cpp
     native/ipc_server.cpp
     native/safety_manager.cpp
+    native/probe_registry.cpp
     native/target_profiles.cpp
 )
 

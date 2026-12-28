@@ -72,7 +72,8 @@ WinDivertManager::WinDivertManager(EngineConfig config)
       flow_tracker_(process_tracker_, config_.flow_config),
       socket_monitor_(flow_tracker_, config_.enable_ipv6),
       dpi_engine_(config_.dpi_config),
-      dns_fixer_(config_.dns_fix, log_, config_.process_config.enabled_profiles) {}
+      dns_fixer_(config_.dns_fix, log_, config_.process_config.enabled_profiles),
+      probes_(config_.process_config.enabled_profiles, config_.enable_ipv6) {}
 
 WinDivertManager::~WinDivertManager() {
     stop();
@@ -92,6 +93,21 @@ void WinDivertManager::set_dns_fix_enabled(bool enabled) noexcept {
 
 bool WinDivertManager::dns_fix_enabled() const noexcept {
     return dns_fixer_.enabled();
+}
+
+void WinDivertManager::set_ui_pid(uint32_t pid) {
+    probes_.set_ui_pid(pid);
+}
+
+ProbeRegistration WinDivertManager::register_probe(const ProbeRequest& request) {
+    if (config_.mode != NetworkMode::ActiveDpi || !is_running()) {
+        return ProbeRegistration{0, ProbeError::Unavailable};
+    }
+    return probes_.register_probe(request, SteadyClock::now());
+}
+
+std::optional<ProbeResult> WinDivertManager::cancel_probe(uint64_t probe_id) {
+    return probes_.cancel(probe_id, SteadyClock::now());
 }
 
 bool WinDivertManager::validate_filter_syntax(
@@ -379,7 +395,51 @@ std::size_t WinDivertManager::inject_tcp_segments(
     return injected;
 }
 
+std::size_t WinDivertManager::inject_split(
+    const DpiDecision& decision,
+    const void* windivert_addr,
+    bool& out_fake_sent) noexcept {
+    out_fake_sent = false;
+    if (!decision.fake_packet.empty()) {
+        // The decoy goes out first so the DPI box classifies the flow on it.
+        try {
+            const std::vector<std::vector<uint8_t>> fake_batch{decision.fake_packet};
+            out_fake_sent = inject_tcp_segments(fake_batch, windivert_addr) == 1;
+        } catch (const std::bad_alloc&) {
+        }
+    }
+    return inject_tcp_segments(decision.segments, windivert_addr);
+}
+
+OwnerVerdict WinDivertManager::judge_target_owners(std::span<const uint32_t> owner_pids) {
+    return judge_socket_owners(owner_pids, [this](uint32_t pid) {
+        if (!process_is_running(pid)) {
+            return PidStatus::Gone;
+        }
+        if (process_tracker_.is_discord_pid(pid)) {
+            return PidStatus::VerifiedTarget;
+        }
+        // Verification also fails if the process exited in the meantime.
+        return process_is_running(pid) ? PidStatus::NotTarget : PidStatus::Gone;
+    });
+}
+
 OwnerVerdict WinDivertManager::measure_owner(
+    const uint8_t* packet_bytes,
+    uint32_t packet_len,
+    const OwnerJudge& judge) noexcept {
+    try {
+        const ParsedPacket parsed = PacketFilter::parse(packet_bytes, packet_len, true);
+        if (!parsed.valid_five_tuple) {
+            return OwnerVerdict::Unknown;
+        }
+        return judge(query_socket_owner_pids(parsed.flow_key));
+    } catch (const std::exception&) {
+        return OwnerVerdict::Unknown;
+    }
+}
+
+OwnerVerdict WinDivertManager::measure_quic_owner(
     const uint8_t* packet_bytes,
     uint32_t packet_len) noexcept {
     try {
@@ -387,17 +447,13 @@ OwnerVerdict WinDivertManager::measure_owner(
         if (!parsed.valid_five_tuple) {
             return OwnerVerdict::Unknown;
         }
-        return judge_socket_owners(
-            query_socket_owner_pids(parsed.flow_key), [this](uint32_t pid) {
-                if (!process_is_running(pid)) {
-                    return PidStatus::Gone;
-                }
-                if (process_tracker_.is_discord_pid(pid)) {
-                    return PidStatus::VerifiedTarget;
-                }
-                // Verification also fails if the process exited in the meantime.
-                return process_is_running(pid) ? PidStatus::NotTarget : PidStatus::Gone;
-            });
+        const TimePoint now = SteadyClock::now();
+        if (const auto cached = quic_owners_.find(parsed.flow_key, now)) {
+            return *cached;
+        }
+        const OwnerVerdict verdict = judge_target_owners(query_socket_owner_pids(parsed.flow_key));
+        quic_owners_.store(parsed.flow_key, verdict, now);
+        return verdict;
     } catch (const std::exception&) {
         return OwnerVerdict::Unknown;
     }
@@ -454,17 +510,10 @@ void WinDivertManager::handle_verified_discord_packet(
             const OwnerVerdict owner = decision.segments.empty()
                 ? OwnerVerdict::Unknown
                 : measure_owner(decision.segments.front().data(),
-                                static_cast<uint32_t>(decision.segments.front().size()));
+                                static_cast<uint32_t>(decision.segments.front().size()),
+                                [this](std::span<const uint32_t> pids) { return judge_target_owners(pids); });
             bool fake_sent = false;
-            if (!decision.fake_packet.empty()) {
-                // The decoy goes out first so the DPI box classifies the flow on it.
-                try {
-                    const std::vector<std::vector<uint8_t>> fake_batch{decision.fake_packet};
-                    fake_sent = inject_tcp_segments(fake_batch, windivert_addr) == 1;
-                } catch (const std::bad_alloc&) {
-                }
-            }
-            const auto injected = inject_tcp_segments(decision.segments, windivert_addr);
+            const auto injected = inject_split(decision, windivert_addr, fake_sent);
             if (log_.enabled()) {
                 try {
                     const std::string_view sni(reinterpret_cast<const char*>(packet_bytes) +
@@ -493,7 +542,7 @@ void WinDivertManager::handle_verified_discord_packet(
         }
         case DpiAction::DropPacket: {
             // Used exclusively for verified Discord outbound UDP 443 QUIC fallback.
-            count_modified_packet(measure_owner(packet_bytes, packet_len));
+            count_modified_packet(measure_quic_owner(packet_bytes, packet_len));
             quic_packets_dropped_discord_.fetch_add(1, std::memory_order_relaxed);
             break;
         }
@@ -503,6 +552,51 @@ void WinDivertManager::handle_verified_discord_packet(
             break;
         }
     }
+}
+
+bool WinDivertManager::try_handle_probe(
+    const ParsedPacket& parsed,
+    const uint8_t* packet_bytes,
+    uint32_t packet_len,
+    const void* windivert_addr) noexcept {
+    std::optional<ProbeAdmission> probe;
+    DpiDecision decision;
+    OwnerVerdict owner = OwnerVerdict::Unknown;
+    try {
+        probe = probes_.admit_hello(parsed, SteadyClock::now(), query_socket_owner_pids);
+        if (!probe) {
+            return false;
+        }
+        decision = dpi_engine_.process_discord_outbound_packet(
+            packet_bytes, packet_len, parsed.flow_key.protocol, parsed.flow_key.remote_port,
+            probe->profile);
+        if (decision.action != DpiAction::ReplaceWithSegments || decision.segments.empty()) {
+            return false;
+        }
+        // Measured again on the bytes that will be sent, as for target flows.
+        const uint32_t ui_pid = probes_.ui_pid();
+        owner = measure_owner(
+            decision.segments.front().data(),
+            static_cast<uint32_t>(decision.segments.front().size()),
+            [ui_pid](std::span<const uint32_t> pids) { return judge_probe_owner(pids, ui_pid); });
+    } catch (const std::exception&) {
+        return false;
+    }
+
+    bool fake_sent = false;
+    const auto injected = inject_split(decision, windivert_addr, fake_sent);
+    if (injected == 0) {
+        return false;
+    }
+    probes_.mark_modified(probe->id);
+    if (owner != OwnerVerdict::VerifiedTarget) {
+        count_modified_packet(owner);
+    }
+    log_.write("probe tls split id={} split_mode={} fake={}{} segments_sent={}/{}",
+               probe->id, to_string(decision.split_mode), to_string(decision.fake_mode),
+               decision.fake_mode == FakeMode::None ? "" : (fake_sent ? "(sent)" : "(failed)"),
+               injected, decision.segments.size());
+    return true;
 }
 
 void WinDivertManager::network_thread_loop() {
@@ -569,6 +663,10 @@ void WinDivertManager::network_thread_loop() {
             parsed.flow_key.protocol == static_cast<uint8_t>(Protocol::Udp) &&
             parsed.flow_key.remote_port == 53) {
             reinject_unchanged(buffer.data(), recv_len, &addr);
+            continue;
+        }
+
+        if (is_active_dpi && try_handle_probe(parsed, buffer.data(), recv_len, &addr)) {
             continue;
         }
 
@@ -662,6 +760,10 @@ EngineStatsSnapshot WinDivertManager::snapshot_stats() const {
     s.tcp_segments_injected = tcp_segments_injected_.load(std::memory_order_relaxed);
     s.quic_packets_dropped_discord =
         quic_packets_dropped_discord_.load(std::memory_order_relaxed);
+
+    const ProbeCounters probes = probes_.counters();
+    s.probe_hellos_modified = probes.hellos_modified;
+    s.probe_hellos_rejected = probes.hellos_rejected;
 
     flow_tracker_.populate_stats(s);
     dns_fixer_.populate_stats(s);

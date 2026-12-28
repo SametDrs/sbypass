@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -68,6 +69,26 @@ void test_dns_padding() {
     CHECK(response_is_poisoned(message) == PoisonVerdict::Clean);
     message[11] = 1; // A declared additional record must still parse.
     CHECK(response_is_poisoned(message) == PoisonVerdict::Unparseable);
+}
+
+void test_nxdomain_reply() {
+    using namespace std::string_view_literals;
+    constexpr auto name = "\3www\6roblox\3com\0"sv;
+    auto message = response(1, 0);
+    CHECK(!is_nxdomain_reply(message, name)); // NODATA is handled as a usable answer.
+    for (const int rcode : {1, 2, 4, 5}) { // Includes SERVFAIL and REFUSED.
+        message[3] = static_cast<uint8_t>(0x80 | rcode);
+        CHECK(!is_nxdomain_reply(message, name));
+    }
+    message[3] = 0x83;
+    CHECK(is_nxdomain_reply(message, name));
+    CHECK(!is_nxdomain_reply(message, "\6roblox\3com\0"sv));
+    CHECK(!is_nxdomain_reply({}, name));
+    message.pop_back();
+    CHECK(!is_nxdomain_reply(message, name));
+    message = response(28, 0);
+    message[3] = 0x83;
+    CHECK(!is_nxdomain_reply(message, name));
 }
 
 void test_dns_work_queues() {
@@ -355,6 +376,7 @@ struct Registrar {
         sbypass_test::register_test("poisoned_a_after_cname", &test_poisoned_a_after_cname);
         sbypass_test::register_test("clean_answers", &test_clean_answers);
         sbypass_test::register_test("dns_padding", &test_dns_padding);
+        sbypass_test::register_test("nxdomain_reply", &test_nxdomain_reply);
         sbypass_test::register_test("dns_work_queues", &test_dns_work_queues);
         sbypass_test::register_test("truncated_and_malformed_responses", &test_truncated_and_malformed_responses);
         sbypass_test::register_test("compression_loops", &test_compression_loops);

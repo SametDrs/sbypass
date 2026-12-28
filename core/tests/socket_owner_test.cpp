@@ -7,6 +7,7 @@
 #include "sdpi/socket_owner.hpp"
 #include "test_support.hpp"
 
+#include <chrono>
 #include <vector>
 
 namespace {
@@ -29,6 +30,46 @@ void test_judge_owners() {
     CHECK(judge_socket_owners(Pids{0}, status) == OwnerVerdict::Unknown);
     CHECK(judge_socket_owners(Pids{210}, status) == OwnerVerdict::Unknown);
     CHECK(judge_socket_owners(Pids{}, status) == OwnerVerdict::Unknown);
+}
+
+void test_owner_verdict_cache() {
+    using namespace std::chrono_literals;
+    const TimePoint start{1000s};
+    const auto key_for = [](uint16_t port, Protocol protocol = Protocol::Udp) {
+        FlowKey key;
+        key.local_addr = IpAddress128::from_ipv4_host(0x0a000001);
+        key.remote_addr = IpAddress128::from_ipv4_host(0xa29f89e8);
+        key.local_port = port;
+        key.remote_port = 443;
+        key.protocol = static_cast<uint8_t>(protocol);
+        return key;
+    };
+    constexpr auto lifetime = OwnerVerdictCache::kLifetime;
+    OwnerVerdictCache cache;
+    CHECK(!cache.find(key_for(5000), start));
+    cache.store(key_for(5000), OwnerVerdict::NotTarget, start);
+    CHECK(cache.find(key_for(5000), start) == OwnerVerdict::NotTarget);
+    CHECK(!cache.find(key_for(5001), start));
+    CHECK(!cache.find(key_for(5000, Protocol::Tcp), start));
+    // Use does not extend the lifetime.
+    CHECK(cache.find(key_for(5000), start + lifetime - 1ms) == OwnerVerdict::NotTarget);
+    CHECK(!cache.find(key_for(5000), start + lifetime));
+    cache.store(key_for(5000), OwnerVerdict::VerifiedTarget, start + lifetime);
+    CHECK(cache.find(key_for(5000), start + lifetime) == OwnerVerdict::VerifiedTarget);
+
+    // A full cache drops expired entries first, then the oldest one.
+    OwnerVerdictCache full;
+    constexpr auto limit = static_cast<uint16_t>(OwnerVerdictCache::kMaxEntries);
+    for (uint16_t i = 0; i < limit; ++i) {
+        full.store(key_for(i), OwnerVerdict::VerifiedTarget, start + i * 1ms);
+    }
+    full.store(key_for(limit), OwnerVerdict::Unknown, start + 300ms);
+    CHECK(!full.find(key_for(0), start + 300ms));
+    CHECK(full.find(key_for(1), start + 300ms));
+    CHECK(full.find(key_for(limit), start + 300ms) == OwnerVerdict::Unknown);
+    full.store(key_for(1000), OwnerVerdict::Unknown, start + 1200ms);
+    CHECK(full.find(key_for(limit), start + 1200ms));
+    CHECK(full.find(key_for(1000), start + 1200ms));
 }
 
 struct Socket {
@@ -155,6 +196,7 @@ void test_process_is_running() {
 struct Registrar {
     Registrar() {
         sbypass_test::register_test("judge_owners", &test_judge_owners);
+        sbypass_test::register_test("owner_verdict_cache", &test_owner_verdict_cache);
         sbypass_test::register_test("real_socket_owner", &test_real_socket_owner);
         sbypass_test::register_test("process_is_running", &test_process_is_running);
     }

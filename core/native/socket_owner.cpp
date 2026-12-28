@@ -128,10 +128,11 @@ std::vector<uint32_t> query_socket_owner_pids(const FlowKey& key) {
         } else {
             collect_udp<MIB_UDPTABLE_OWNER_PID>(key, AF_INET, owners);
         }
-        if (!owners.empty()) {
-            return owners;
+        if (tcp && !owners.empty()) {
+            return owners; // The exact connection exists only once.
         }
-        // A dual-stack socket can send IPv4 while being listed only as IPv6.
+        // A dual-stack socket can send IPv4 while being listed only as IPv6. For UDP it
+        // can share the port with an IPv4 socket of another process.
     }
     if (tcp) {
         collect_tcp<MIB_TCP6TABLE_OWNER_PID>(key, AF_INET6, owners);
@@ -171,6 +172,31 @@ bool process_is_running(uint32_t pid) noexcept {
     const bool exited = GetExitCodeProcess(process, &exit_code) && exit_code != STILL_ACTIVE;
     CloseHandle(process);
     return !exited;
+}
+
+std::optional<OwnerVerdict> OwnerVerdictCache::find(const FlowKey& key, TimePoint now) const {
+    std::lock_guard lock(mutex_);
+    const auto it = entries_.find(key);
+    if (it == entries_.end() || now - it->second.measured_at >= kLifetime) {
+        return std::nullopt;
+    }
+    return it->second.verdict;
+}
+
+void OwnerVerdictCache::store(const FlowKey& key, OwnerVerdict verdict, TimePoint measured_at) {
+    std::lock_guard lock(mutex_);
+    if (entries_.size() >= kMaxEntries && !entries_.contains(key)) {
+        std::erase_if(entries_, [measured_at](const auto& item) {
+            return measured_at - item.second.measured_at >= kLifetime;
+        });
+        if (entries_.size() >= kMaxEntries) {
+            entries_.erase(std::min_element(
+                entries_.begin(), entries_.end(), [](const auto& a, const auto& b) {
+                    return a.second.measured_at < b.second.measured_at;
+                }));
+        }
+    }
+    entries_.insert_or_assign(key, Entry{verdict, measured_at});
 }
 
 } // namespace discorddpi

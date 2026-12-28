@@ -5,14 +5,19 @@
 #define NOMINMAX
 #endif
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <sddl.h>
+#include "windivert.h"
 
 #include "sdpi/ipc_server.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
+#include <cstring>
 #include <sstream>
 #include <unordered_map>
 
@@ -284,6 +289,140 @@ bool parse_flat_json_object(
     return false;
 }
 
+using JsonFields = std::unordered_map<std::string, JsonVal>;
+
+std::string make_probe_error(std::string_view code, std::string_view message) {
+    return "{\"ok\":false,\"error\":\"" + json_escape(message) + "\",\"code\":\"" +
+           json_escape(code) + "\"}";
+}
+
+// Accepts only a plain positive decimal integer without sign, fraction, exponent or
+// leading zero.
+template <typename Int>
+bool read_positive_integer(const JsonFields& fields, const char* name, Int& out) {
+    const auto it = fields.find(name);
+    if (it == fields.end() || it->second.kind != JsonValKind::Number) {
+        return false;
+    }
+    const std::string& text = it->second.str;
+    if (text.empty() || text.front() < '1' || text.front() > '9') {
+        return false;
+    }
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
+    return error == std::errc{} && end == text.data() + text.size();
+}
+
+std::optional<IpAddress128> parse_ip_literal(const std::string& text) {
+    // The character check also excludes embedded NULs and IPv6 scope IDs.
+    if (text.empty() || text.size() >= INET6_ADDRSTRLEN ||
+        text.find_first_not_of("0123456789abcdefABCDEF:.") != std::string::npos) {
+        return std::nullopt;
+    }
+    if (text.find(':') == std::string::npos) {
+        IN_ADDR v4{};
+        char canonical[INET_ADDRSTRLEN]{};
+        if (InetPtonA(AF_INET, text.c_str(), &v4) != 1 ||
+            InetNtopA(AF_INET, &v4, canonical, sizeof(canonical)) == nullptr ||
+            text != canonical) {
+            return std::nullopt;
+        }
+        return IpAddress128::from_ipv4_host(WinDivertHelperNtohl(v4.S_un.S_addr));
+    }
+    IN6_ADDR v6{};
+    if (InetPtonA(AF_INET6, text.c_str(), &v6) != 1) {
+        return std::nullopt;
+    }
+    UINT network[4]{};
+    UINT host[4]{};
+    std::memcpy(network, &v6, sizeof(network));
+    WinDivertHelperNtohIPv6Address(network, host);
+    const auto address = IpAddress128::from_windivert_words(host);
+    if (address.is_ipv4_mapped()) {
+        return std::nullopt; // IPv4 must be written as IPv4.
+    }
+    return address;
+}
+
+std::string handle_register_probe(const JsonFields& fields, const IpcProbeCallbacks& callbacks) {
+    ProbeRequest request{};
+    const auto profile = fields.find("profile");
+    const auto remote = fields.find("remote_addr");
+    if (fields.size() != 4 || profile == fields.end() || remote == fields.end() ||
+        fields.find("local_port") == fields.end() ||
+        profile->second.kind != JsonValKind::String || remote->second.kind != JsonValKind::String) {
+        return make_probe_error(
+            "invalid_request", "Tam olarak 'profile', 'local_port' ve 'remote_addr' gerekli.");
+    }
+    if (profile->second.str == "discord") {
+        request.profile = Profile::Discord;
+    } else if (profile->second.str == "roblox") {
+        request.profile = Profile::Roblox;
+    } else {
+        return make_probe_error("invalid_request", "'profile' discord veya roblox olmalidir.");
+    }
+    if (!read_positive_integer(fields, "local_port", request.local_port)) {
+        return make_probe_error("invalid_port", "'local_port' 1024-65535 olmalidir.");
+    }
+    const auto address = parse_ip_literal(remote->second.str);
+    if (!address) {
+        return make_probe_error("invalid_address", "'remote_addr' gecerli bir IP adresi degil.");
+    }
+    request.remote_addr = *address;
+
+    const ProbeRegistration registration = callbacks.on_register
+        ? callbacks.on_register(request)
+        : ProbeRegistration{0, ProbeError::Unavailable};
+    if (!registration.error) {
+        return "{\"ok\":true,\"cmd\":\"register_probe\",\"probe_id\":" +
+               std::to_string(registration.id) + ",\"expires_in_ms\":" +
+               std::to_string(kProbeLifetime.count()) + "}";
+    }
+    switch (*registration.error) {
+        case ProbeError::InvalidPort:
+            return make_probe_error("invalid_port", "'local_port' 1024-65535 olmalidir.");
+        case ProbeError::InvalidAddress:
+            return make_probe_error("invalid_address", "'remote_addr' test edilebilir bir adres degil.");
+        case ProbeError::ProfileDisabled:
+            return make_probe_error("profile_disabled", "Bu profil motorda acik degil.");
+        case ProbeError::Ipv6Disabled:
+            return make_probe_error("ipv6_disabled", "IPv6 motorda kapali.");
+        case ProbeError::PortBusy:
+            return make_probe_error("port_busy", "Bu yerel port icin zaten bir test kaydi var.");
+        case ProbeError::LimitReached:
+            return make_probe_error("probe_limit", "Es zamanli test siniri doldu.");
+        case ProbeError::Unavailable:
+            break;
+    }
+    return make_probe_error("probe_unavailable", "Baglanti testi kullanilamiyor.");
+}
+
+std::string handle_cancel_probe(const JsonFields& fields, const IpcProbeCallbacks& callbacks) {
+    uint64_t id = 0;
+    if (fields.size() != 2 || !read_positive_integer(fields, "probe_id", id)) {
+        return make_probe_error("invalid_request", "Yalnizca gecerli bir 'probe_id' gerekli.");
+    }
+    const auto result = callbacks.on_cancel ? callbacks.on_cancel(id) : std::nullopt;
+    if (!result) {
+        return make_probe_error("unknown_probe", "Test kaydi bulunamadi veya suresi doldu.");
+    }
+    const char* name = "unused";
+    switch (*result) {
+        case ProbeResult::Rejected:
+            name = "rejected";
+            break;
+        case ProbeResult::Unmodified:
+            name = "unmodified";
+            break;
+        case ProbeResult::Modified:
+            name = "modified";
+            break;
+        case ProbeResult::Unused:
+            break;
+    }
+    return "{\"ok\":true,\"cmd\":\"cancel_probe\",\"probe_id\":" + std::to_string(id) +
+           ",\"result\":\"" + name + "\"}";
+}
+
 std::string serialize_status_json(const IpcStatusPayload& p) {
     std::ostringstream oss;
     oss << "{\"ok\":true,\"cmd\":\"get_status\""
@@ -341,6 +480,8 @@ std::string serialize_status_json(const IpcStatusPayload& p) {
         << ",\"tcp_packets_segmented\":" << s.tcp_packets_segmented
         << ",\"tcp_segments_injected\":" << s.tcp_segments_injected
         << ",\"quic_packets_dropped_discord\":" << s.quic_packets_dropped_discord
+        << ",\"probe_hellos_modified\":" << s.probe_hellos_modified
+        << ",\"probe_hellos_rejected\":" << s.probe_hellos_rejected
         << ",\"dns_queries_seen\":" << s.dns_queries_seen
         << ",\"dns_queries_fixed\":" << s.dns_queries_fixed
         << ",\"dns_doh_failures\":" << s.dns_doh_failures
@@ -465,11 +606,13 @@ IpcServer::IpcServer(
     IpcServerConfig config,
     StatusCallback on_status,
     ConfigUpdateCallback on_update_config,
-    ShutdownCallback on_shutdown)
+    ShutdownCallback on_shutdown,
+    IpcProbeCallbacks probe_callbacks)
     : config_(std::move(config)),
       on_status_(std::move(on_status)),
       on_update_config_(std::move(on_update_config)),
-      on_shutdown_(std::move(on_shutdown)) {}
+      on_shutdown_(std::move(on_shutdown)),
+      probe_callbacks_(std::move(probe_callbacks)) {}
 
 IpcServer::~IpcServer() {
     stop();
@@ -757,6 +900,14 @@ std::string IpcServer::handle_json_line(
             return make_error_json(err_msg.empty() ? "Yapilandirma guncellenemedi." : err_msg);
         }
         return "{\"ok\":true,\"cmd\":\"update_config\"}";
+    }
+
+    if (cmd == "register_probe") {
+        return handle_register_probe(fields, probe_callbacks_);
+    }
+
+    if (cmd == "cancel_probe") {
+        return handle_cancel_probe(fields, probe_callbacks_);
     }
 
     if (cmd == "shutdown") {

@@ -200,6 +200,7 @@ ParsedPacket PacketFilter::parse(
         src_port = WinDivertHelperNtohs(tcp_hdr->SrcPort);
         dst_port = WinDivertHelperNtohs(tcp_hdr->DstPort);
 
+        out.tcp_seq = WinDivertHelperNtohl(tcp_hdr->SeqNum);
         out.tcp_fin = (tcp_hdr->Fin != 0);
         out.tcp_syn = (tcp_hdr->Syn != 0);
         out.tcp_rst = (tcp_hdr->Rst != 0);

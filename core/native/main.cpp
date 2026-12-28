@@ -425,6 +425,9 @@ int wmain(int argc, wchar_t* wide_argv[]) {
             if (!quiet_console) {
                 std::cerr << "UYARI: " << watchdog_warning << "\n";
             }
+        } else {
+            // The watchdog holds the process handle, so the PID cannot be reused.
+            engine.set_ui_pid(gui_pid);
         }
     }
 
@@ -502,7 +505,12 @@ int wmain(int argc, wchar_t* wide_argv[]) {
                     reset_discord_on_stop.store(*reset_override, std::memory_order_release);
                 }
                 safety.request_stop();
-            });
+            },
+            discorddpi::IpcProbeCallbacks{
+                [&](const discorddpi::ProbeRequest& request) {
+                    return engine.register_probe(request);
+                },
+                [&](uint64_t probe_id) { return engine.cancel_probe(probe_id); }});
 
         const auto ipc_res = ipc_server->start();
         if (!ipc_res.ok) {
@@ -543,6 +551,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
                       << " | QUIC_Drop=" << s.quic_packets_dropped_discord
                       << " | DigerPkt=" << s.packets_non_discord_passthrough
                       << " | DigerDegisen=" << s.packets_non_discord_modified
+                      << " | SahibiBelirsiz=" << s.packets_modified_owner_unknown
                       << "\n";
         }
     }
@@ -593,7 +602,8 @@ int wmain(int argc, wchar_t* wide_argv[]) {
                   << final_stats.pending_timeout_passthrough << " / "
                   << final_stats.pending_overflow_passthrough << "\n"
                   << "  Islenen Discord paketi        : " << final_stats.packets_modified << "\n"
-                  << "  Degistirilen Discord disi pkt : " << final_stats.packets_non_discord_modified << "\n";
+                  << "  Degistirilen Discord disi pkt : " << final_stats.packets_non_discord_modified << "\n"
+                  << "  Sahibi belirsiz degisen pkt   : " << final_stats.packets_modified_owner_unknown << "\n";
     }
 
     return 0;

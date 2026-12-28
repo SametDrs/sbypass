@@ -16,6 +16,7 @@ struct ParsedPacket {
 
     FlowKey flow_key{};
 
+    uint32_t tcp_seq{0};
     uint8_t tcp_flags{0};
     bool tcp_syn{false};
     bool tcp_ack{false};

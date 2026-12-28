@@ -202,6 +202,7 @@ struct EngineStatsSnapshot {
     // Subset of packets_modified (TLS splits and QUIC drops; DNS fixes are scoped by
     // domain, not process, and are not included). Ownership is measured against the
     // Windows socket tables, independently of the flow table that allowed the change.
+    // Connection-test probes are included only if the UI process does not own them.
     uint64_t packets_non_discord_modified{0}; // Owned by a non-target process; expected 0
     uint64_t packets_modified_owner_unknown{0}; // Owner could not be measured
 
@@ -212,6 +213,11 @@ struct EngineStatsSnapshot {
     uint64_t tcp_packets_segmented{0};
     uint64_t tcp_segments_injected{0};
     uint64_t quic_packets_dropped_discord{0};
+
+    // Connection-test probes of the UI. They are not part of the counters above, except
+    // that a modified probe with an unexpected owner is counted as an isolation problem.
+    uint64_t probe_hellos_modified{0};
+    uint64_t probe_hellos_rejected{0}; // Wrong or missing SNI, or wrong socket owner
 
     uint64_t dns_queries_seen{0};
     uint64_t dns_queries_fixed{0};

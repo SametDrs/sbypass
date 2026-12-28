@@ -542,10 +542,10 @@ struct DnsFixer::State {
             L"Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n";
 
         ResolverHealth::Tried tried;
-        bool responded = false; // A DNS message arrived, even if it was unusable.
+        bool answered = false; // A resolver stated that the name does not exist.
         while (should_resolve(deadline)) {
             const auto started = SteadyClock::now();
-            const auto index = resolver_health.next(tried, responded, started);
+            const auto index = resolver_health.next(tried, answered, started);
             if (!index) {
                 break;
             }
@@ -628,9 +628,12 @@ struct DnsFixer::State {
                         resolver_health.succeeded(*index);
                         return answers;
                     }
-                    // Often specific to this name (e.g. NXDOMAIN), so no cooldown.
-                    responded = true;
-                    log.write("doh resolver={} stage=invalid_dns_message winhttp_error=0", resolver);
+                    // Often specific to this name (e.g. NXDOMAIN), so no cooldown. After
+                    // SERVFAIL or REFUSED the resolvers in cooldown are still worth trying.
+                    const bool nxdomain = is_nxdomain_reply(Bytes(body.data(), used), name);
+                    answered = answered || nxdomain;
+                    log.write("doh resolver={} stage={} winhttp_error=0", resolver,
+                              nxdomain ? "nxdomain" : "invalid_dns_message");
                     break;
                 }
                 used += received;

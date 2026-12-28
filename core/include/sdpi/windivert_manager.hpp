@@ -4,6 +4,7 @@
 #include "sdpi/dns_fixer.hpp"
 #include "sdpi/engine_log.hpp"
 #include "sdpi/flow_tracker.hpp"
+#include "sdpi/probe_registry.hpp"
 #include "sdpi/process_tracker.hpp"
 #include "sdpi/socket_monitor.hpp"
 #include "sdpi/socket_owner.hpp"
@@ -11,7 +12,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <thread>
 
@@ -60,6 +64,12 @@ public:
     void set_dns_fix_enabled(bool enabled) noexcept;
     [[nodiscard]] bool dns_fix_enabled() const noexcept;
 
+    // Allows connection-test probes from this process. Call only while a handle to it
+    // is held open, so that its PID cannot be reused.
+    void set_ui_pid(uint32_t pid);
+    [[nodiscard]] ProbeRegistration register_probe(const ProbeRequest& request);
+    [[nodiscard]] std::optional<ProbeResult> cancel_probe(uint64_t probe_id);
+
     [[nodiscard]] EngineStatsSnapshot snapshot_stats() const;
     [[nodiscard]] std::vector<ProcessIdentity> active_discord_processes() const;
     [[nodiscard]] std::vector<FlowRecord> active_discord_flows() const;
@@ -88,6 +98,14 @@ private:
         uint32_t packet_len,
         const void* windivert_addr) noexcept;
 
+    // Returns true if the packet was a valid probe ClientHello and its segments were
+    // sent. Otherwise the packet must still take the normal path.
+    [[nodiscard]] bool try_handle_probe(
+        const ParsedPacket& parsed,
+        const uint8_t* packet_bytes,
+        uint32_t packet_len,
+        const void* windivert_addr) noexcept;
+
     void reinject_unchanged(
         const uint8_t* packet_bytes,
         uint32_t packet_len,
@@ -102,9 +120,25 @@ private:
         const std::vector<std::vector<uint8_t>>& segments,
         const void* base_windivert_addr) noexcept;
 
+    // Sends the optional decoy, then the segments. Returns the number of segments sent.
+    [[nodiscard]] std::size_t inject_split(
+        const DpiDecision& decision,
+        const void* windivert_addr,
+        bool& out_fake_sent) noexcept;
+
+    using OwnerJudge = std::function<OwnerVerdict(std::span<const uint32_t>)>;
+    [[nodiscard]] OwnerVerdict judge_target_owners(std::span<const uint32_t> owner_pids);
+
     // Asks Windows who owns the flow of an outbound packet, read from the packet's
     // own bytes. Call before changing the flow, while its socket still exists.
     [[nodiscard]] OwnerVerdict measure_owner(
+        const uint8_t* packet_bytes,
+        uint32_t packet_len,
+        const OwnerJudge& judge) noexcept;
+    // Same for a dropped QUIC packet of a target flow. These can arrive in bursts, so
+    // the verdict of a flow is reused briefly. Only UDP target flows use the cache;
+    // TLS splits (at most four per flow) and probes are always measured.
+    [[nodiscard]] OwnerVerdict measure_quic_owner(
         const uint8_t* packet_bytes,
         uint32_t packet_len) noexcept;
     void count_modified_packet(OwnerVerdict owner) noexcept;
@@ -116,6 +150,8 @@ private:
     SocketMonitor socket_monitor_;
     DpiEngine dpi_engine_;
     DnsFixer dns_fixer_;
+    ProbeRegistry probes_;
+    OwnerVerdictCache quic_owners_;
 
     void* network_handle_{nullptr};
     std::atomic<bool> running_{false};

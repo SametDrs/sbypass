@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "sdpi/dpi_engine.hpp"
+#include "sdpi/probe_registry.hpp"
 #include "sdpi/types.hpp"
 
 #include <atomic>
@@ -38,6 +39,11 @@ struct IpcConfigUpdate {
     std::optional<bool> reset_discord_on_stop{};
 };
 
+struct IpcProbeCallbacks {
+    std::function<ProbeRegistration(const ProbeRequest&)> on_register{};
+    std::function<std::optional<ProbeResult>(uint64_t probe_id)> on_cancel{};
+};
+
 struct IpcServerConfig {
     // Validated pipe token ([A-Za-z0-9._-], 1..64 chars). Full path becomes \\.\pipe\<token>.
     std::string pipe_token{"DiscordDPI.Engine"};
@@ -63,7 +69,8 @@ public:
         IpcServerConfig config,
         StatusCallback on_status,
         ConfigUpdateCallback on_update_config,
-        ShutdownCallback on_shutdown);
+        ShutdownCallback on_shutdown,
+        IpcProbeCallbacks probe_callbacks = {});
     ~IpcServer();
 
     IpcServer(const IpcServer&) = delete;
@@ -104,6 +111,7 @@ private:
     StatusCallback on_status_;
     ConfigUpdateCallback on_update_config_;
     ShutdownCallback on_shutdown_;
+    IpcProbeCallbacks probe_callbacks_;
 
     std::string pipe_path_{};
     void* pipe_handle_{nullptr};
