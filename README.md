@@ -36,15 +36,17 @@ Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil a
 | **Discord** | `%LOCALAPPDATA%\Discord*` altındaki, `"Discord Inc."` imzalı Discord süreçleri |
 | **Roblox** | Roblox Player ve Roblox Studio (imzacı doğrulamalı); roblox.com ve rbxcdn alan adları için DNS düzeltme |
 | **Tarayıcılar** | Chrome, Edge, Firefox, Brave, Opera (imzacı doğrulamalı); tarayıcının tüm trafiği için baypas |
+| **Kendi uygulamaların** | Seçip onayladığınız en çok 16 `.exe` (ör. Rojo, Discord botu); yalnızca Discord ve Roblox adreslerine giden bağlantıları etkilenir |
 
 ---
 
 ## 🚀 Öne Çıkan Özellikler
 
+- **Kendi Uygulamanı Ekleme:** İmzalı uygulama yolu ve imzacısıyla, imzasız uygulama yolu ve SHA-256 özetiyle tanınır. İmzacı ya da imzasız dosya değişirse yeniden onayınız istenir.
 - **Süreç Bazlı İzolasyon:** Hedef süreçler exe adı ve Authenticode imzacısıyla doğrulanır. Profil dışı uygulamaların TCP ve QUIC paketleri değiştirilmez; bu, Windows bağlantı tablosundan ayrıca ölçülür (`packets_non_discord_modified`). DNS düzeltme süreç değil alan adı bazlıdır.
 - **Zehirli DNS Koruması:** ISS'nin döndürdüğü engel sayfası adresleri yakalanır ve DNS-over-HTTPS (Cloudflare/Google) ile doğru adreslerle değiştirilir. Tarayıcıda "Güvenli DNS" ayarına gerek kalmaz.
 - **Alan Adı Bazlı DNS Düzeltme:** Yalnızca açık profillerin alan adları için giden sorgular DNS-over-HTTPS ile yanıtlanır. Diğer adların DNS yanıtına yalnızca içinde bilinen bir engel sayfası adresi varsa dokunulur: o adın doğru adresi Cloudflare ya da Google'a sorulur. Bu adlar günlüğe yazılmaz.
-- **Engel Adresi Öğrenme (isteğe bağlı, varsayılan kapalı):** Motor `--dns-learning` ile başlatılırsa ISS'nizin engel sayfası adresini öğrenir. Bunun için arada bir hem DNS sunucunuza hem Cloudflare/Google'a sabit birkaç ad sorar (discord.com, www.roblox.com, www.wattpad.com, pastebin.com ve karşılaştırma adları); ziyaret ettiğiniz siteleri kullanmaz ve kaydetmez. Öğrenilen adres bütün sitelerin yanıtlarında aranır. Aile, okul ya da şirket filtresi de ISS engeli gibi göründüğünden, böyle bir filtre kullanıyorsanız açmayın; DNS sunucusu elle ayarlanmışsa öğrenme kendiliğinden devre dışı kalır.
+- **Engel Adresi Öğrenme (isteğe bağlı, varsayılan kapalı):** Ayarlardan açarsanız sbypass, ISS'nizin engel sayfası adresini öğrenir. Bunun için arada bir hem DNS sunucunuza hem Cloudflare/Google'a sabit birkaç ad sorar (discord.com, www.roblox.com, www.wattpad.com, pastebin.com ve karşılaştırma adları); ziyaret ettiğiniz siteleri kullanmaz ve kaydetmez. Öğrenilen adres bütün sitelerin yanıtlarında aranır. Aile, okul ya da şirket filtresi de ISS engeli gibi göründüğünden, böyle bir filtre kullanıyorsanız açmayın; DNS sunucusu elle ayarlanmışsa öğrenme kendiliğinden devre dışı kalır.
 - **Gizlilik:** Tarayıcı trafiğinde ziyaret edilen sitelerin adları (SNI) günlüğe yazılmaz.
 - **Ses, Görüntü ve Oyun Trafiği:** UDP (RTP/DTLS, Roblox oyun trafiği) doğrudan geçer; gecikme eklenmez.
 - **Bağlantı Testi:** Discord ve Roblox için DNS, TCP ve gerçek TLS+SNI denemesi yapar; çalışan bir strateji bulursa önerir.
@@ -52,13 +54,15 @@ Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil a
 - **Kendini Toparlama:** Motor beklenmedik kapanırsa bildirim gösterir ve yeniden başlatmayı dener.
 - **İmzalı Güncelleme:** Yeni sürümü bildirir, yalnızca **Güncelle** dediğinizde indirip kurar. İmzası geçersiz paketi kurmaz.
 - **Canlı Ping Göstergesi** ve **Tek Tıkla Bağlantı Onarımı** SDPI'den devralınmıştır.
-- **Sistem Tepsisi:** Windows açılışında sessizce başlayabilir, pencere kapatıldığında tepside çalışmaya devam eder.
+- **Hedef Durumu:** Her hedefin çalışıp çalışmadığı ve korunup korunmadığı ana ekranda ayrı görünür.
+- **Hata Raporu:** Ayarlardan masaüstüne tek bir ZIP kaydeder; kullanıcı adı, yol, SID, IP ve site adları ayıklanır. sbypass raporu hiçbir yere göndermez; paylaşmadan önce yine de içine bakın.
+- **Sistem Tepsisi:** Windows açılışında sessizce başlayabilir, pencere kapatıldığında tepside çalışmaya devam eder. Hedefler tepsi menüsünden de açılıp kapatılır; bu sırada motor yeniden başlar.
 
 ---
 
 ## 🛠️ Hızlı Başlangıç
 
-1. `sbypass_0.2.0_x64-setup.exe` dosyasını çalıştırın ve yönetici iznini (UAC) onaylayın.
+1. `sbypass_0.3.0_x64-setup.exe` dosyasını çalıştırın ve yönetici iznini (UAC) onaylayın.
 2. **Hedefler** bölümünden istediğiniz profilleri seçin.
 3. Ortadaki güç düğmesine basın. Halka yeşile döndüğünde trafik yönlendiriliyordur.
 
@@ -74,7 +78,7 @@ cmake --build core/build --config Release
 # 2) Masaüstü uygulaması (Tauri 2) ve kurulum dosyası
 cd desktop
 npm install
-npm run tauri build   # -> src-tauri/target/release/bundle/nsis/sbypass_0.2.0_x64-setup.exe
+npm run tauri build   # -> src-tauri/target/release/bundle/nsis/sbypass_0.3.0_x64-setup.exe
 ```
 
 ---

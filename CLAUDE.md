@@ -20,6 +20,9 @@ Sıra önemlidir: Rust derlemesi, denetimi ve testleri `engine/` içindeki motor
 - Güncelleme Tauri'nin `Update::install` işleviyle kurulmaz; o, dosyayı kullanıcının yazabildiği `%TEMP%` içine koyar. Kurulum dosyası yalnızca yöneticinin yazabildiği veri klasöründe durur.
 - NSIS dosyalarında `taskkill` için `/T` kullanılmaz; güncellemeyi yapan kurulum programını da kapatabilir. Sistem araçları `$SYSDIR` ile tam yoldan çağrılır.
 - Tarayıcı trafiğindeki site adları günlüğe yazılmaz.
+- `get_status` çıktısına eklenen alan hata raporuna kendiliğinden girmez; `redact.rs` içindeki izin listesine de eklenir. Kişisel veri taşıyan alan eklenmez.
+- Kendi uygulamalar yalnızca Discord ve Roblox SNI'lerinde işlenir; QUIC'leri düşürülmez, çünkü hedefin adı denetlenmez.
+- `--dns-learning` varsayılan kapalı kalır: aile, okul ya da şirket filtresi ISS engelinden ayırt edilemez ve aşılırdı.
 - Mutex, pipe, zamanlanmış görev ve veri klasörü adları SDPI'ninkilerden ayrı kalır.
 
 ## Yayın
