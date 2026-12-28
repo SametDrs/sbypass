@@ -11,7 +11,6 @@ constexpr uint16_t kTypeNs = 2;
 constexpr uint16_t kTypeSoa = 6;
 constexpr uint16_t kTypePtr = 12;
 constexpr uint16_t kTypeMx = 15;
-constexpr uint16_t kTypeAAAA = 28;
 // Türk Telekom block page. Extend when other ISPs are seen.
 constexpr uint8_t kBlockV4[] = {195, 175, 254, 2};
 constexpr uint8_t kBlockV6[] = {0x2a, 0x01, 0x03, 0x58, 0x40, 0x14, 0x0a, 0x00,
@@ -136,7 +135,11 @@ bool valid_opt(const Record& record, Bytes message) noexcept {
 
 } // namespace dns_wire
 
-PoisonVerdict response_is_poisoned(std::span<const uint8_t> dns_message) noexcept {
+namespace {
+
+// Poisoned means that `matches` accepted an A or AAAA address in the answer section.
+template <typename Matches>
+PoisonVerdict scan_response(std::span<const uint8_t> dns_message, Matches matches) noexcept {
     using namespace dns_wire;
     if (dns_message.size() < kHeaderSize || dns_message.size() > 65535) {
         return PoisonVerdict::Unparseable;
@@ -195,7 +198,7 @@ PoisonVerdict response_is_poisoned(std::span<const uint8_t> dns_message) noexcep
             if (record.data_size != (record.type == kTypeA ? 4u : 16u)) {
                 return PoisonVerdict::Unparseable;
             }
-            if (i < answers && is_block_ip(dns_message.subspan(record.data_offset, record.data_size))) {
+            if (i < answers && matches(dns_message.subspan(record.data_offset, record.data_size))) {
                 poisoned = true;
             }
         }
@@ -204,9 +207,23 @@ PoisonVerdict response_is_poisoned(std::span<const uint8_t> dns_message) noexcep
     return poisoned ? PoisonVerdict::Poisoned : PoisonVerdict::Clean;
 }
 
+} // namespace
+
+PoisonVerdict response_is_poisoned(std::span<const uint8_t> dns_message) noexcept {
+    return scan_response(dns_message, dns_wire::is_block_ip);
+}
+
+bool response_has_address(std::span<const uint8_t> dns_message,
+                          std::span<const uint8_t> address) noexcept {
+    return scan_response(dns_message, [address](std::span<const uint8_t> candidate) noexcept {
+        return std::ranges::equal(candidate, address);
+    }) == PoisonVerdict::Poisoned;
+}
+
 bool is_nxdomain_reply(
     std::span<const uint8_t> dns_message,
-    std::string_view wire_name) noexcept {
+    std::string_view wire_name,
+    uint16_t type) noexcept {
     using namespace dns_wire;
     constexpr uint16_t kRcodeMask = 0x000f;
     constexpr uint16_t kNxDomain = 3;
@@ -215,7 +232,7 @@ bool is_nxdomain_reply(
     return response_is_poisoned(dns_message) == PoisonVerdict::Clean &&
         (read_u16(dns_message.data() + 2) & kRcodeMask) == kNxDomain &&
         read_question(dns_message, question, false) &&
-        question.type == kTypeA && question.name.view() == wire_name;
+        question.type == type && question.name.view() == wire_name;
 }
 
 } // namespace discorddpi

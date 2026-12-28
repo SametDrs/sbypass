@@ -9,6 +9,7 @@
 #include "test_support.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <initializer_list>
 #include <string_view>
 #include <thread>
@@ -112,7 +113,9 @@ void test_dns_work_queues() {
     CHECK(queues.pop() == 1000);
     CHECK(queues.try_push(DnsQueue::Outbound, 257));
     CHECK(queues.next() == DnsQueue::Outbound);
-    CHECK(queues.discard_poison() == 63);
+    std::deque<int> poison;
+    queues.take_poison(poison);
+    CHECK(poison.size() == 63 && poison.front() == 1001 && poison.back() == 1063);
     CHECK(queues.pop() == 257);
     CHECK(!queues.next());
 }

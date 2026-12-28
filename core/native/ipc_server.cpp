@@ -523,7 +523,10 @@ std::string serialize_status_json(const IpcStatusPayload& p) {
         << ",\"pending_hit_non_discord\":" << s.pending_hit_non_discord
         << ",\"pending_timeout_passthrough\":" << s.pending_timeout_passthrough
         << ",\"pending_overflow_passthrough\":" << s.pending_overflow_passthrough
-        << "}";
+        << "}"
+        << ",\"dns_learning\":{\"state\":\"" << s.dns_learning_state
+        << "\",\"learned_addresses\":" << s.dns_learned_addresses
+        << ",\"last_result\":\"" << s.dns_learning_result << "\"}";
 
     // Active verified Discord processes (capped at 32)
     oss << ",\"processes\":[";

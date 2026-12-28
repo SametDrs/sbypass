@@ -231,6 +231,10 @@ struct EngineStatsSnapshot {
     uint64_t dns_cache_hits{0};
     uint64_t dns_poison_replaced{0};
     uint64_t dns_poison_dropped{0};
+    // Learning the block page address of the provider. Both texts are static.
+    const char* dns_learning_state{"disabled"};
+    const char* dns_learning_result{"none"};
+    uint32_t dns_learned_addresses{0};
 
     uint64_t bytes_discord_out{0};
     uint64_t bytes_discord_in{0};
