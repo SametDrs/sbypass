@@ -15,6 +15,8 @@ const EMAIL: &str = "<e-posta>";
 const SID: &str = "<SID>";
 const USER: &str = "<kullanıcı>";
 const COMPUTER: &str = "<bilgisayar>";
+const SIGNER: &str = "<imzacı>";
+const ID: &str = "<kimlik>";
 const LONG_LINE: &str = "<uzun satır çıkarıldı>";
 const MAX_LINE: usize = 8192;
 
@@ -32,6 +34,9 @@ const FOLDERS: &[&str] = &["system32","syswow64","drivers","logs","engine","upda
 /// Names in the packet filter that the engine logs.
 const FILTER_FIELDS: &[&str] = &["tcp.payloadlength","tcp.payload","tcp.dstport","tcp.srcport","udp.payloadlength",
     "udp.payload","udp.dstport","udp.srcport","ip.dstaddr","ip.srcaddr","ip.protocol","ipv6.dstaddr","ipv6.srcaddr","ipv6.nexthdr"];
+/// The signers of the built-in profiles (`target_profiles.cpp`). Any other may be the name of a person.
+const SIGNERS: &[&str] = &["discord inc.","roblox corporation","google llc","microsoft corporation","mozilla corporation","brave software, inc.",
+    "opera norway as"];
 /// Accounts that every Windows has.
 const COMMON_USERS: &[&str] = &["public","default","all users","default user","defaultuser0","administrator","guest",
     "defaultaccount","wdagutilityaccount","system"];
@@ -40,15 +45,24 @@ const COMMON_USERS: &[&str] = &["public","default","all users","default user","d
 const WORDS: &[&str] = &["","discord","roblox","active","observe","observe_divert","observe_sniff","off","none","badseq","badsum","ttl",
     "record_and_sni","sni_middle","first_byte","drop_discord_quic_443","reset_connections","keep","close_discord",
     "DEBUG","INFO","WARNING","ERROR","stopped","starting","running","stopping","error","idle","checking","downloading","installing",
-    "ok","offline","no_resolver","dns","tcp","tls","certificate","not_applied"];
+    "ok","offline","no_resolver","dns","tcp","tls","certificate","not_applied",
+    // Own applications
+    "not_running","changed","missing","invalid","relative_path","network_path","device_path","invalid_path","not_found","access_denied","busy",
+    "not_a_file","not_executable","app_alias","cloud_only","too_large","redirected","unsupported_volume","read_failed","duplicate",
+    "invalid_signer","invalid_hash",
+    // DNS learning
+    "disabled","waiting","probing","confirming","learned","candidate","known_address","not_blocked","blocked_without_address","shared_hosting",
+    "insufficient_evidence","captive_portal","no_reply","no_network","doh_unavailable","network_changed","rejected","aborted","manual_dns"];
 
+const PROFILES: &[&str] = &["discord","roblox","browsers","custom"];
+const PROFILE_COUNTERS: &[&str] = &["processes","tcp_flows","udp_flows","modified_connections","dns_fixes"];
 const SETTINGS: &[(&str,&[&str])] = &[
-    ("profiles",&["discord","roblox","browsers"]),
+    ("profiles",PROFILES),
     ("general",&["start_with_windows","start_minimized","auto_connect_on_start","minimize_to_tray","auto_fallback",
         "auto_detect_discord","launch_discord_on_start","on_stop_discord_action","log_level","auto_health_check",
         "diagnostics_mode","auto_update_check"]),
     ("process_match",&["verify_signature"]),
-    ("engine",&["mode","pending_queue_timeout_ms","pending_queue_max_packets","flow_idle_timeout_s","ipv6","dns_fix","fake_mode"]),
+    ("engine",&["mode","pending_queue_timeout_ms","pending_queue_max_packets","flow_idle_timeout_s","ipv6","dns_fix","dns_learning","fake_mode"]),
     ("tcp_strategy",&["enabled","target_ports","split_mode","reverse_order"]),
     ("udp_strategy",&["mode"]),
     ("quic_strategy",&["mode"]),
@@ -107,7 +121,17 @@ pub fn settings(prefs: &Value, defaults: &Value) -> Value {
     for key in ["install_roots","required_signer"] {
         out["process_match"][format!("{key}_is_default")] = json!(prefs["process_match"][key] == defaults["process_match"][key]);
     }
+    // Not which applications these are.
+    out.insert("custom_apps".into(),apps(&prefs["custom_apps"],|app| {
+        let mut kept = pick(app,&["enabled"]);
+        kept.insert("signed".into(),json!(app["signer"].is_string()));
+        kept
+    }));
     Value::Object(out)
+}
+
+fn apps(list: &Value, kept: impl Fn(&Value) -> Map<String,Value>) -> Value {
+    list.as_array().into_iter().flatten().take(16).map(|app| Value::Object(kept(app))).collect()
 }
 
 /// `status` is the snapshot that the UI shows.
@@ -123,6 +147,10 @@ pub fn status(status: &Value, redactor: Option<&Redactor>) -> Value {
     for key in ["ui_error","ui_warning","last_error","last_warning"] { out.insert(key.into(),free(redactor,&status[key])); }
     out.insert("config".into(),Value::Object(pick(&status["config"],CONFIG)));
     out.insert("stats".into(),Value::Object(pick(&status["stats"],COUNTERS)));
+    let profiles = PROFILES.iter().filter_map(|name| Some(((*name).to_owned(),Value::Object(pick(status["profiles"].get(name)?,PROFILE_COUNTERS))))).collect();
+    out.insert("profiles".into(),Value::Object(profiles));
+    out.insert("custom_apps".into(),apps(&status["custom_apps"],|app| pick(app,&["state","detail"])));
+    out.insert("dns_learning".into(),Value::Object(pick(&status["dns_learning"],&["state","learned_addresses","last_result"])));
     let mut update = pick(&status["update"],&["stage","percent"]);
     update.insert("version".into(),version(&status["update"]["version"]));
     update.insert("error".into(),free(redactor,&status["update"]["error"]));
@@ -155,9 +183,9 @@ pub fn connection_test(test: &Value, redactor: Option<&Redactor>) -> Value {
 pub struct Known { pub users: Vec<String>, pub computers: Vec<String> }
 
 pub struct Redactor {
-    path: Regex, kept: Regex, os_error: Regex, field: Regex, header: Regex, secret: Regex, bearer: Regex, url: Regex,
+    path: Regex, kept: Regex, os_error: Regex, short: Regex, field: Regex, signer: Regex, header: Regex, secret: Regex, bearer: Regex, url: Regex,
     email: Regex, sid: Regex, mac: Regex, host: Regex, version: Regex, installer: Regex, v6: Regex, clock: Regex, v4: Regex,
-    long: Regex, invisible: Regex, names: Vec<(Regex,&'static str)>,
+    id: Regex, long: Regex, invisible: Regex, names: Vec<(Regex,&'static str)>,
     /// Finds quickly that a line holds none of the names.
     any_name: Option<Regex>,
 }
@@ -166,6 +194,7 @@ impl Redactor {
     pub fn new(known: &Known) -> Result<Self,regex::Error> {
         // A path separator as it is, doubled by escaping, or percent-encoded.
         const SEP: &str = r"(?:[\\/]|%5c|%2f)+";
+        const SHORT: &str = r"[^\s\\/:*?\x22'<>|,;=()\[\]]+~\d{1,6}(?:\.[\p{L}\p{N}_-]{1,3})?";
         const QUOTED: &str = r#"\\*"(?:[^"\\]|\\.)*"?|\\*'[^']*'?"#;
         let mut names = Vec::new();
         for (list, mark) in [(&known.computers,COMPUTER),(&known.users,USER)] {
@@ -180,13 +209,18 @@ impl Redactor {
                 r"|(?P<b>\\{{2,}}(?:[?.]\\+)?[^\s\\\x22]|\\\?\?\\+[^\s\\]|[\\/]+device[\\/]+[^\s\\/])",
                 r"|(?:^|[^:/])(?P<c>/{{2,}}(?:[?.]/+)?[^\s/\x22])",
                 // Folder of the user through a variable.
-                r"|(?P<d>%[a-z0-9_()]+%[\\/]+|~[\\/]+)"),sep=SEP))?,
+                r"|(?P<d>%[a-z0-9_()]+%[\\/]+|~[\\/]+)",
+                // Relative path that starts with a short name such as MEHMET~1.
+                r"|(?P<e>{short}{sep})"),sep=SEP,short=SHORT))?,
             kept: Regex::new(r"(?i)^[a-z]:[\\/]+(?:windows|program files[\\/]+sbypass|programdata[\\/]+sbypass)(?P<tail>(?:[\\/]+[a-z0-9_.-]+)*)")?,
             os_error: Regex::new(r"(?i)\s*\(os error -?\d+\)[\s.,;)]*$")?,
             field: Regex::new(&format!(r#"(?i)\b(?P<key>(?:qname|sni|host|hostname|server_name|domain)\s*[=:]\s*)(?P<value>{QUOTED}|[^\s,;"']+)"#))?,
+            short: Regex::new(SHORT)?,
+            signer: Regex::new(&format!(r#"(?i)\b(?P<key>(?:subject|issuer|publisher|signer(?:[_ ]?(?:name|subject))?)[\\"']*\s*[=:]\s*)(?P<value>{QUOTED}|.+)"#))?,
             header: Regex::new(r"(?i)(?P<key>(?:authorization|cookie)[\\\x22']*\s*[=:]).*")?,
-            secret: Regex::new(&format!(concat!(r"(?i)(?P<key>(?:token|secret|password|passwd|passphrase|parola|şifre|sifre|api[_-]?key|private[_-]?key",
-                r"|credentials?|signature|session[_-]?id)[\\\x22']*\s*[=:]\s*)(?:{}|[^\s,;&\x22']+)"),QUOTED))?,
+            // A password may hold any character, so without quotes everything up to the end of the line goes.
+            secret: Regex::new(&format!(concat!(r"(?i)(?P<key>(?:token|secret|password|passwd|pwd|passphrase|parola|[şs][iİ]fre|api[_ -]?key|private[_ -]?key",
+                r"|credential|signature|session[_ -]?id)\p{{L}}*[\\\x22']*\s*[=:]\s*)(?P<value>{}|.+)"),QUOTED))?,
             bearer: Regex::new(r"(?i)\b(?P<key>bearer|basic)\s+[a-z0-9._~+/=-]{6,}")?,
             url: Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"<>]*"#)?,
             email: Regex::new(r#"[^\s"'<>(),:;=\[\]{}|\\/]+(?:@|%40)\[?[^\s"'<>(),:;=\[\]{}|\\/]+"#)?,
@@ -198,6 +232,8 @@ impl Redactor {
             v6: Regex::new(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*(?P<zone>%[\p{L}\p{N}_.-]+)?")?,
             clock: Regex::new(r"^\d{1,2}:\d{2}:\d{2}(?:\.\d+)?$")?,
             v4: Regex::new(r"\d{1,3}(?:[.-]\d{1,3}){3}")?,
+            // Accounts, servers and messages of Discord have such numbers.
+            id: Regex::new(r"[0-9]{17,}")?,
             long: Regex::new(r"[A-Za-z0-9+/_-]{12,}={0,2}")?,
             invisible: Regex::new(r"[\p{Cc}\p{Cf}]")?,
             any_name: if any.is_empty() { None } else { Some(Regex::new(&any)?) },
@@ -219,15 +255,19 @@ impl Redactor {
 
     fn pass(&self, line: &str) -> String {
         // Paths come first: they may hold anything else, and what is left of one could not be recognized any more.
-        let mut text = self.paths(line);
+        let mut text = self.short.replace_all(&self.paths(line),PATH).into_owned();
         text = self.field.replace_all(&text,|found: &Captures<'_>| {
             let value = &found["value"];
             let bare = value.trim_matches(['\\','"','\'']);
             if listed(HOSTS,bare) || NO_NAMES.contains(&bare) || bare == "." { return found[0].to_owned(); }
-            let quote = if value.contains('"') {"\""} else {""};
-            format!("{}{quote}{SITE}{quote}",&found["key"])
+            hidden(found,SITE)
         }).into_owned();
-        for rule in [&self.header,&self.secret] { text = rule.replace_all(&text,format!("${{key}}{SECRET}")).into_owned(); }
+        text = self.signer.replace_all(&text,|found: &Captures<'_>| {
+            let bare = found["value"].trim().trim_matches(['\\','"','\'']);
+            if bare.is_empty() || listed(SIGNERS,bare) { found[0].to_owned() } else { hidden(found,SIGNER) }
+        }).into_owned();
+        text = self.header.replace_all(&text,format!("${{key}}{SECRET}")).into_owned();
+        text = self.secret.replace_all(&text,|found: &Captures<'_>| hidden(found,SECRET)).into_owned();
         text = self.bearer.replace_all(&text,format!("${{key}} {SECRET}")).into_owned();
         text = self.url.replace_all(&text,|found: &Captures<'_>| address(&found[0])).into_owned();
         for (rule, mark) in [(&self.email,EMAIL),(&self.sid,SID),(&self.mac,MAC)] { text = rule.replace_all(&text,mark).into_owned(); }
@@ -247,6 +287,7 @@ impl Redactor {
             }
         }).into_owned();
         text = replace(&self.v4,&text,|address| (!allowed(address)).then_some(IP));
+        text = self.id.replace_all(&text,ID).into_owned();
         text = replace(&self.long,&text,|token| {
             if WORDS.contains(&token) { return None; }
             let mixed = token.bytes().any(|b| b.is_ascii_digit()) && token.bytes().any(|b| b.is_ascii_alphabetic());
@@ -263,7 +304,7 @@ impl Redactor {
         let mut out = String::new();
         let mut at = 0;
         while let Some(found) = self.path.captures_at(line,at) {
-            let Some(start) = ["a","b","c","d"].iter().find_map(|name| found.name(name)) else { break; };
+            let Some(start) = ["a","b","c","d","e"].iter().find_map(|name| found.name(name)) else { break; };
             let mut end = path_end(line,start.end());
             if let Some(error) = self.os_error.find(&line[start.end()..end]) { end = start.end() + error.start(); }
             out.push_str(&line[at..start.start()]);
@@ -319,6 +360,12 @@ fn allowed(address: &str) -> bool {
     canonical(address).is_some_and(|ip| ip != IpAddr::V6(Ipv6Addr::UNSPECIFIED) && ADDRESSES.iter().any(|known| canonical(known) == Some(ip)))
 }
 
+/// `mark` instead of the value, in quotes when that had some: a second pass has to find the same end of it.
+fn hidden(found: &Captures<'_>, mark: &str) -> String {
+    let quote = if found["value"].contains(['"','\'']) {"\""} else {""};
+    format!("{}{quote}{mark}{quote}",&found["key"])
+}
+
 fn replace(rule: &Regex, text: &str, mark: impl Fn(&str) -> Option<&'static str>) -> String {
     rule.replace_all(text,|found: &Captures<'_>| mark(&found[0]).map_or_else(|| found[0].to_owned(),str::to_owned)).into_owned()
 }
@@ -345,20 +392,23 @@ fn variants(names: &[String]) -> Vec<String> {
     out
 }
 
-/// Replaces a name that is not a part of a longer word. Marks stay as they are.
+/// Replaces a name that is not a part of a longer word, with digits after it. Marks stay as they are.
 fn whole_words(name: &Regex, text: &str, mark: &str) -> String {
     let mut out = String::new();
     let mut at = 0;
     let mut from = 0;
     while let Some(found) = name.find_at(text,from) {
-        let (before, after) = (text[..found.start()].chars().next_back(),text[found.end()..].chars().next());
+        let mut end = found.end();
+        // A short name with a digit is rather something like "x64".
+        if found.as_str().chars().count() >= 3 { end = text.len() - text[end..].trim_start_matches(char::is_numeric).len(); }
+        let (before, after) = (text[..found.start()].chars().next_back(),text[end..].chars().next());
         if before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric) || marked(text,found.start()) {
             from = found.start() + text[found.start()..].chars().next().map_or(1,char::len_utf8);
             continue;
         }
         out.push_str(&text[at..found.start()]);
         out.push_str(mark);
-        at = found.end();
+        at = end;
         from = at;
     }
     out + &text[at..]
@@ -366,7 +416,7 @@ fn whole_words(name: &Regex, text: &str, mark: &str) -> String {
 
 /// True inside one of the marks this module writes.
 fn marked(text: &str, at: usize) -> bool {
-    const MARKS: &[&str] = &[REMOVED,PATH,SITE,SECRET,IP,MAC,EMAIL,SID,USER,COMPUTER,"<adres>"];
+    const MARKS: &[&str] = &[REMOVED,PATH,SITE,SECRET,IP,MAC,EMAIL,SID,USER,COMPUTER,SIGNER,ID,"<adres>"];
     text[..at].rfind('<').is_some_and(|start| MARKS.iter().any(|mark| text[start..].starts_with(mark) && at < start + mark.len()))
 }
 
@@ -432,6 +482,7 @@ mod tests {
         assert_eq!(r.text("ZEYNEP, zeynep_2 ve Zeynep'in"),"<kullanıcı>, <kullanıcı>_2 ve <kullanıcı>'in");
         assert_eq!(r.text(r"MASA-ORNEK7\zeynep | masa-ornek7"),r"<bilgisayar>\<kullanıcı> | <bilgisayar>");
         assert_eq!(r.text("zeynepler Public"),"zeynepler Public");
+        assert_eq!(r.text("zeynep123, Zeynep2024'ün zeynep1x"),"<kullanıcı>, <kullanıcı>'ün zeynep1x");
         for name in ["Işık Örnek","IŞIK ÖRNEK","ışık örnek","işik","Örnek",r"I\u015f\u0131k",r"\u00D6rnek"] { assert!(r.text(&format!("[{name}]")).contains(USER),"{name}"); }
         // A name that is also the word of a mark does not break the marks.
         assert_eq!(r.text("zeynep kullanıcı"),"<kullanıcı> <kullanıcı>");
@@ -482,6 +533,41 @@ mod tests {
     }
 
     #[test]
+    fn secrets_of_several_words_go() {
+        for text in ["parola: çok gizli, uzun & kelime","Wi-Fi parolası = çok gizli kelime","password=\"çok gizli\" ","{\"password\":\"çok gizli\"}","ŞİFRE: çok gizli kelime",
+            "api key: çok gizli","token='çok gizli' x"] {
+            assert!(gone(text,&["çok","gizli ","kelime"]).contains(SECRET),"{text}");
+        }
+    }
+
+    #[test]
+    fn long_numbers_go() {
+        for id in ["80351110224678912","175928847299117063","1234567890123456789","12345678901234567890"] {
+            for text in [format!("id {id}"),format!("a-{id}"),format!("<@{id}>"),format!("channels/{id}/x")] { gone(&text,&[id,&id[4..]]); }
+        }
+        same("bytes=1234567890123456 at 1790000000");
+    }
+
+    #[test]
+    fn signers_go_except_the_built_in_ones() {
+        assert_eq!(redactor().text(r#"profile-signer-mismatch path="C:\\Users\\x\\update.exe" subject="Ahmet Yılmaz""#),r#"profile-signer-mismatch path="<yol>" subject="<imzacı>""#);
+        for text in ["subject=Ahmet Yılmaz, Ltd. Şti.",r#"subject="OOO \"Ahmet\" Yılmaz" x"#,"signer: Ahmet Yılmaz",r#"{"signer":"Ahmet Yılmaz"}"#,"signer_name='Ahmet Yılmaz'",
+            r#"subject="Discord Inc. Ahmet Yılmaz""#] { gone(text,&["ahmet","yılmaz"]); }
+        for name in ["Discord Inc.","Roblox Corporation","Google LLC","Microsoft Corporation","Mozilla Corporation","Brave Software, Inc.","Opera Norway AS"] {
+            same(&format!("profile-signer-mismatch subject=\"{name}\""));
+        }
+        same("subject=\"\"");
+    }
+
+    #[test]
+    fn short_names_go_without_a_drive() {
+        for text in [r"MEHMET~1\GIZLI~1\not.txt",r"dosya: MEHMET~1\Gizli İş\not.txt","MEHMET~1","(GIZLI~12.TXT)","MEHMET~1/Gizli"] {
+            assert!(gone(text,&["mehmet","gizli","not.txt","~1"]).contains(PATH),"{text}");
+        }
+        same("yaklaşık ~5 ms");
+    }
+
+    #[test]
     fn lines_of_the_app_and_the_engine_stay_useful() {
         for text in ["1790000000 [INFO] Motor hazır.",
             "1790000000 [WARNING] Motor durumu alınamadı: Motor yanıtı zaman aşımına uğradı.",
@@ -515,11 +601,12 @@ mod tests {
     fn settings_pass_by_list_only() {
         let defaults = json!({"process_match":{"install_roots":["a"],"required_signer":"b","verify_signature":true}});
         let prefs = json!({"profiles":{"discord":true,"mehmet":true},"engine":{"mode":"active","fake_mode":"mehmet","ipv6":{"mehmet":1}},
-            "tcp_strategy":{"target_ports":[443,8443]},"custom_apps":[{"path":"mehmet"}],
+            "tcp_strategy":{"target_ports":[443,8443]},"custom_apps":[{"path":"mehmet","signer":"mehmet","sha256":null,"enabled":true},{"path":"x","signer":null,"sha256":"mehmet","enabled":"mehmet"}],
             "process_match":{"install_roots":["D:\\mehmet"],"required_signer":"b","verify_signature":true}});
         let out = settings(&prefs,&defaults);
         assert!(!out.to_string().contains("mehmet"),"{out}");
         assert_eq!(out["profiles"],json!({"discord":true}));
+        assert_eq!(out["custom_apps"],json!([{"enabled":true,"signed":true},{"enabled":REMOVED,"signed":false}]));
         assert_eq!(out["engine"],json!({"mode":"active","fake_mode":REMOVED,"ipv6":REMOVED}));
         assert_eq!(out["tcp_strategy"]["target_ports"],json!([443,8443]));
         assert_eq!(out["process_match"],json!({"verify_signature":true,"install_roots_is_default":false,"required_signer_is_default":true}));
@@ -529,7 +616,10 @@ mod tests {
     fn status_passes_by_list_only() {
         let raw = json!({"cmd":"get_status","engine_version":"0.3.0","app_version":"0.3.0","engine_state":"running","network_filter":"mehmet",
             "processes":[{"exe_path":"mehmet"}],"flows":[{"remote_addr":"mehmet"}],"stats":{"packets_seen_total":7,"mehmet":1,"uptime_ms":"mehmet"},
-            "config":{"split_mode":"sni_middle","target_ports":["mehmet"]},"ui_error":"C:\\Users\\mehmet","last_error":"","settings":{"a":"mehmet"},
+            "config":{"split_mode":"sni_middle","target_ports":["mehmet"]},
+            "profiles":{"discord":{"processes":2,"mehmet":1},"custom":{"processes":"mehmet"},"mehmet":{"processes":1}},
+            "custom_apps":[{"path":"C:\\mehmet.exe","state":"changed","detail":null},{"path":"mehmet","state":"invalid","detail":"access_denied"},{"state":"mehmet"}],
+            "dns_learning":{"state":"learned","learned_addresses":2,"last_result":"known_address","addresses":["mehmet"]},"ui_error":"C:\\Users\\mehmet","last_error":"","settings":{"a":"mehmet"},
             "update":{"stage":"idle","version":"mehmet","error":"mehmet@example.org","percent":0}});
         for redactor in [Some(&redactor()),None] {
             let out = status(&raw,redactor);
@@ -537,6 +627,9 @@ mod tests {
             assert_eq!((&out["engine_version"],&out["stats"]["packets_seen_total"]),(&json!("0.3.0"),&json!(7)));
             assert_eq!(out["ui_error"],if redactor.is_some() { PATH } else { REMOVED });
             assert_eq!(out["last_error"],"");
+            assert_eq!(out["profiles"],json!({"discord":{"processes":2},"custom":{"processes":REMOVED}}));
+            assert_eq!(out["custom_apps"],json!([{"state":"changed","detail":null},{"state":"invalid","detail":"access_denied"},{"state":REMOVED}]));
+            assert_eq!(out["dns_learning"],json!({"state":"learned","learned_addresses":2,"last_result":"known_address"}));
         }
         let stopped = status(&json!({"app_version":"0.3.0","engine_version":"0.3.0","engine_state":"stopped"}),None);
         assert_eq!((&stopped["engine_answers"],&stopped["engine_version"],&stopped["engine_version_expected"]),(&json!(false),&Value::Null,&json!("0.3.0")));

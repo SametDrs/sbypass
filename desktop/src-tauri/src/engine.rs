@@ -1,7 +1,23 @@
-use crate::{autostart, child::Child, ipc::Pipe, sdpi_check::sdpi_engine_running, settings::enabled_profiles};
+use crate::{apps, autostart, child::Child, ipc::Pipe, sdpi_check::sdpi_engine_running, settings::enabled_profiles};
 use serde_json::{json, Value};
-use std::{fmt, path::Path, process::Command, sync::Arc, time::Duration};
+use std::{fmt, path::{Path,PathBuf}, process::Command, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout_at, Instant};
+
+/// What the engine protects. It cannot change this while it runs.
+fn target_args(settings: &Value) -> Vec<String> {
+    let mut args = vec!["--profiles".into(), enabled_profiles(settings).join(",")];
+    args.extend(apps::engine_args(settings));
+    args
+}
+
+/// The folder of the engine files.
+pub fn directory(resources: &Path) -> PathBuf {
+    let dir = resources.join("engine");
+    if cfg!(debug_assertions) && !dir.join("sbypass-engine.exe").is_file() {
+        return Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine");
+    }
+    dir
+}
 
 pub fn engine_args(settings: &Value, pipe: &str, gui_pid: u32, log: &Path, sid: Option<&str>) -> Vec<String> {
     let mode = settings["engine"]["mode"].as_str().unwrap_or("active");
@@ -14,11 +30,12 @@ pub fn engine_args(settings: &Value, pipe: &str, gui_pid: u32, log: &Path, sid: 
         mode_flag.into(), "--ipc".into(), "--quiet".into(),
         "--pipe-name".into(), pipe.into(), "--gui-pid".into(), gui_pid.to_string(),
         "--log-file".into(), log.to_string_lossy().into_owned(),
-        "--profiles".into(), enabled_profiles(settings).join(","),
     ];
+    args.extend(target_args(settings));
     if let Some(sid) = sid { args.extend(["--client-sid".to_owned(), sid.to_owned()]); }
     if settings["engine"]["ipv6"] == false { args.push("--no-ipv6".into()); }
     if settings["engine"]["dns_fix"] == false { args.push("--no-dns-fix".into()); }
+    if settings["engine"]["dns_learning"] == true { args.push("--dns-learning".into()); }
     if settings["general"]["on_stop_discord_action"] == "reset_connections" {
         args.push("--reset-discord-on-stop".into());
     }
@@ -77,15 +94,12 @@ pub struct Engine {
     child: Child,
     pipe: Arc<Pipe>,
     launch_config: Value,
-    launch_profiles: Value,
+    launch_targets: Vec<String>,
 }
 
 impl Engine {
     pub fn spawn(resources: &Path, log_file: &Path, settings: &Value) -> Result<Self,String> {
-        let mut dir = resources.join("engine");
-        if cfg!(debug_assertions) && !dir.join("sbypass-engine.exe").is_file() {
-            dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engine");
-        }
+        let dir = directory(resources);
         for file in ["sbypass-engine.exe","WinDivert.dll","WinDivert64.sys"] {
             if !dir.join(file).is_file() { return Err(format!("Motor dosyası bulunamadı: {file}")); }
         }
@@ -97,13 +111,13 @@ impl Engine {
             pipe: Arc::new(Pipe::new(child.pid)),
             child,
             launch_config: settings["engine"].clone(),
-            launch_profiles: settings["profiles"].clone(),
+            launch_targets: target_args(settings),
         })
     }
 
     pub fn requires_restart(&self, settings: &Value) -> bool {
-        self.launch_profiles != settings["profiles"] ||
-            ["ipv6", "dns_fix", "mode", "fake_mode"].iter().any(|key| self.launch_config[key] != settings["engine"][key])
+        self.launch_targets != target_args(settings) ||
+            ["ipv6", "dns_fix", "dns_learning", "mode", "fake_mode"].iter().any(|key| self.launch_config[key] != settings["engine"][key])
     }
 
     pub fn exited(&self) -> Result<Option<Exit>, String> {
@@ -177,6 +191,31 @@ mod tests {
         let args = engine_args(&settings, "sbypass.Engine.42", 42, Path::new("engine.log"), None);
         assert!(args.windows(2).any(|pair| pair == ["--profiles", "discord"]));
         assert!(args.iter().any(|arg| arg == "--reset-discord-on-stop"));
+    }
+
+    #[test]
+    fn own_applications_are_arguments_of_their_own() {
+        let mut settings = defaults();
+        settings["profiles"] = json!({"discord":false, "roblox":false, "browsers":false, "custom":true});
+        settings["custom_apps"] = json!([{"path":r"C:\a.exe","signer":"A","sha256":null,"enabled":true}]);
+        assert_eq!(target_args(&settings), ["--profiles","","--custom-signed",r"C:\a.exe","A"]);
+        let args = engine_args(&settings, "sbypass.Engine.42", 42, Path::new("engine.log"), None);
+        assert!(args.windows(3).any(|part| part == ["--custom-signed",r"C:\a.exe","A"]));
+        // Without an enabled application the switch changes nothing for the engine.
+        settings["custom_apps"][0]["enabled"] = json!(false);
+        let off = target_args(&settings);
+        settings["profiles"]["custom"] = json!(false);
+        assert_eq!(target_args(&settings), off);
+    }
+
+    #[test]
+    fn dns_learning_is_only_mentioned_when_it_is_on() {
+        let args = |on: bool| {
+            let mut settings = defaults();
+            settings["engine"]["dns_learning"] = json!(on);
+            engine_args(&settings, "sbypass.Engine.42", 42, Path::new("engine.log"), None).iter().any(|arg| arg == "--dns-learning")
+        };
+        assert!(args(true) && !args(false));
     }
 
     #[test]

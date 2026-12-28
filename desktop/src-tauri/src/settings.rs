@@ -1,3 +1,4 @@
+use crate::apps;
 use serde_json::{json, Value};
 use std::{collections::{BTreeSet,VecDeque}, ffi::{OsString,c_void}, fs, io::{self, Read, Write},
     os::windows::{ffi::{OsStrExt,OsStringExt}, fs::{MetadataExt,OpenOptionsExt}, io::AsRawHandle},
@@ -15,7 +16,9 @@ use windows::{core::{BOOL,GUID,PCWSTR}, Win32::{
 pub fn defaults() -> Value {
     json!({
         "schema_version": 1,
-        "profiles": {"discord":true, "roblox":true, "browsers":true},
+        // `custom` has an effect only together with entries in `custom_apps`.
+        "profiles": {"discord":true, "roblox":true, "browsers":true, "custom":true},
+        "custom_apps": [],
         "general": {"start_with_windows":false, "start_minimized":false, "auto_connect_on_start":false,
             "minimize_to_tray":false, "auto_fallback":true, "auto_detect_discord":true,
             "launch_discord_on_start":false, "on_stop_discord_action":"reset_connections",
@@ -23,7 +26,7 @@ pub fn defaults() -> Value {
         "process_match":{"install_roots":[r"%LOCALAPPDATA%\Discord",r"%LOCALAPPDATA%\DiscordPTB",r"%LOCALAPPDATA%\DiscordCanary"],
             "required_signer":"Discord Inc.", "verify_signature":true},
         "engine":{"mode":"active", "pending_queue_timeout_ms":75,"pending_queue_max_packets":256,
-            "flow_idle_timeout_s":120,"ipv6":true,"dns_fix":true,"fake_mode":"badseq"},
+            "flow_idle_timeout_s":120,"ipv6":true,"dns_fix":true,"dns_learning":false,"fake_mode":"badseq"},
         "tcp_strategy":{"enabled":true,"target_ports":[443,2053,2083,2087,2096,8443],
             "split_mode":"record_and_sni","reverse_order":true},
         "udp_strategy":{"mode":"observe"}, "quic_strategy":{"mode":"drop_discord_quic_443"}
@@ -76,17 +79,26 @@ pub fn normalize(raw: &Value) -> Value {
         let sorted: BTreeSet<_> = ports.iter().filter_map(Value::as_u64).filter(|n| (1..=65535).contains(n)).collect();
         if !sorted.is_empty() { out["tcp_strategy"]["target_ports"] = json!(sorted.into_iter().take(16).collect::<Vec<_>>()); }
     }
+    out["custom_apps"] = json!(apps::read(&raw["custom_apps"]).0);
     out
 }
 
+/// The profiles with a fixed set of applications.
 pub fn enabled_profiles(settings: &Value) -> Vec<&'static str> {
     ["discord", "roblox", "browsers"].into_iter()
         .filter(|key| settings["profiles"][*key] == true)
         .collect()
 }
 
+/// Everything that protection covers. The user's own applications count once one of them is enabled.
+pub fn enabled_targets(settings: &Value) -> Vec<&'static str> {
+    let mut targets = enabled_profiles(settings);
+    if apps::active(settings).next().is_some() { targets.push("custom"); }
+    targets
+}
+
 pub fn validate_profiles(settings: &Value) -> Result<(), String> {
-    if enabled_profiles(settings).is_empty() {
+    if enabled_targets(settings).is_empty() {
         return Err("En az bir hedef açık olmalı.".into());
     }
     Ok(())
@@ -103,11 +115,35 @@ mod tests {
     }
 
     #[test]
+    fn own_applications_alone_are_a_valid_selection() {
+        let mut settings = normalize(&json!({"profiles":{"discord":false, "roblox":false, "browsers":false, "custom":true},
+            "custom_apps":[{"path":r"C:\a.exe","signer":"A","sha256":null,"enabled":true}]}));
+        assert_eq!(enabled_targets(&settings), ["custom"]);
+        assert!(enabled_profiles(&settings).is_empty());
+        assert!(validate_profiles(&settings).is_ok());
+        settings["custom_apps"][0]["enabled"] = json!(false);
+        assert!(validate_profiles(&settings).is_err());
+        settings["custom_apps"][0]["enabled"] = json!(true);
+        settings["profiles"]["custom"] = json!(false);
+        assert!(validate_profiles(&settings).is_err());
+    }
+
+    #[test]
+    fn settings_of_an_older_version_gain_the_new_options() {
+        let mut old = defaults();
+        old.as_object_mut().unwrap().remove("custom_apps");
+        old["profiles"].as_object_mut().unwrap().remove("custom");
+        old["engine"].as_object_mut().unwrap().remove("dns_learning");
+        assert_eq!(normalize(&old), defaults());
+        assert_eq!(enabled_targets(&normalize(&old)), ["discord","roblox","browsers"]);
+    }
+
+    #[test]
     fn profiles_only_accept_known_booleans() {
         let settings = normalize(&json!({"profiles":{"roblox":"yes"}}));
         assert_eq!(settings["profiles"]["roblox"], true);
         let settings = normalize(&json!({"profiles":{"discord":false, "browsers":false, "unknown":true}}));
-        assert_eq!(settings["profiles"], json!({"discord":false, "roblox":true, "browsers":false}));
+        assert_eq!(settings["profiles"], json!({"discord":false, "roblox":true, "browsers":false, "custom":true}));
     }
 
     #[test]
@@ -120,6 +156,13 @@ mod tests {
         let mut migrated = normalize(&old);
         assert_eq!(migrated["general"].as_object_mut().unwrap().remove("auto_update_check"), Some(json!(true)));
         assert_eq!(migrated, old);
+    }
+
+    #[test]
+    fn dns_learning_has_to_be_chosen() {
+        assert_eq!(defaults()["engine"]["dns_learning"], false);
+        assert_eq!(normalize(&json!({"engine":{"dns_learning":true}}))["engine"]["dns_learning"], true);
+        assert_eq!(normalize(&json!({"engine":{"dns_learning":"yes"}}))["engine"]["dns_learning"], false);
     }
 
     #[test]
@@ -269,13 +312,21 @@ impl Files {
         let old_dir = known_folder(&FOLDERID_RoamingAppData).ok()?.join("sbypass");
         plain(&old_dir).ok()?;
         let raw: Value = serde_json::from_slice(&read_limited(&old_dir.join("settings.json")).ok()?).ok()?;
-        raw.is_object().then(|| normalize(&raw))
+        // That file can be written without administrator rights, so nothing in it was approved by the user.
+        raw.is_object().then(|| {
+            let mut settings = normalize(&raw);
+            settings["custom_apps"] = json!([]);
+            settings
+        })
     }
 
     pub fn load(&self) -> (Value, String) {
         match read_limited(&self.settings) {
             Ok(data) => match serde_json::from_slice::<Value>(&data) {
-                Ok(raw) if raw.is_object() => (normalize(&raw), String::new()),
+                Ok(raw) if raw.is_object() => (normalize(&raw), match apps::read(&raw["custom_apps"]).1 {
+                    0 => String::new(),
+                    dropped => format!("Kendi uygulamalarınızdan {dropped} kayıt geçersiz olduğu için çıkarıldı. Gerekirse ayarlardan yeniden ekleyin."),
+                }),
                 _ => (defaults(), "Ayar dosyası okunamadı. Varsayılan ayarlar kullanılıyor.".into()),
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {

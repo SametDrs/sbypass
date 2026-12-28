@@ -3,8 +3,15 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 type Phase = "stopped" | "starting" | "running" | "stopping" | "error";
+type Profile = "discord" | "roblox" | "browsers" | "custom";
+/** An approved application: `signer` or, without a signature, `sha256` is what the user approved. */
+interface App { path: string; signer: string | null; sha256: string | null; enabled: boolean }
+interface AppStatus { path: string; state: "active" | "not_running" | "changed" | "missing" | "invalid"; detail: string | null }
+interface Counters { processes: number; tcp_flows: number; udp_flows: number; modified_connections: number; dns_fixes?: number }
+interface Inspection { app?: App; interpreter?: boolean; launcher?: boolean; error?: string }
 interface Preferences {
-  profiles: Record<"discord" | "roblox" | "browsers", boolean>;
+  profiles: Record<Profile, boolean>;
+  custom_apps: App[];
   general: Record<string, boolean | string>;
   engine: Record<string, unknown>;
   tcp_strategy: Record<string, unknown>;
@@ -22,6 +29,12 @@ interface Snapshot {
   last_warning?: string;
   ping_ms?: number | null;
   stats?: { active_discord_processes?: number; uptime_ms?: number; dns_queries_fixed?: number; dns_poison_replaced?: number };
+  mode?: string;
+  config?: { tcp_enabled?: boolean };
+  /** Only in the answer of a running engine. */
+  profiles?: Partial<Record<Profile, Counters>>;
+  custom_apps?: AppStatus[];
+  dns_learning?: { state: string; learned_addresses: number; last_result?: string };
   settings: Preferences;
 }
 
@@ -41,7 +54,7 @@ const button = (id: string) => element<HTMLButtonElement>(id);
 const phaseText: Record<Phase, [string, string]> = {
   stopped: ["Kapalı", "Açmak için güç düğmesine basın."],
   starting: ["Bağlanıyor…", "Motorun hazır olması bekleniyor."],
-  running: ["Koruma aktif", ""],
+  running: ["Koruma aktif", "Açık hedefler için çalışıyor."],
   stopping: ["Durduruluyor…", "Motor kapatılıyor."],
   error: ["Hata", "Yeniden denemek için güç düğmesine basın."],
 };
@@ -57,6 +70,30 @@ const outcomeText: Record<Outcome, [string, string, string]> = {
   certificate: ["error", "Sertifika sorunu", "Araya giren bir antivirüs veya ağ olabilir. Bilgisayarın saatini de denetleyin."],
   not_applied: ["warning", "Kesin sonuç yok", "Koruma test bağlantısına uygulanamadı. Antivirüsün HTTPS taramasını kapatıp yeniden deneyin."],
 };
+const profileNames: [Profile, string][] = [["discord", "Discord"], ["roblox", "Roblox"], ["browsers", "Tarayıcılar"], ["custom", "Kendi uygulamaların"]];
+/** Why the engine could not read or use a file. */
+const fileErrors: Record<string, string> = {
+  relative_path: "Dosyanın tam yolu alınamadı. Dosyayı yeniden seçin.",
+  network_path: "Ağdaki uygulamalar eklenemez. Uygulamayı bu bilgisayara kopyalayıp oradan ekleyin.",
+  device_path: "Bu tür bir konumdaki dosya eklenemez.",
+  invalid_path: "Dosyanın konumu veya adı kullanılamıyor.",
+  not_found: "Dosya bulunamadı.",
+  access_denied: "Windows bu dosyanın okunmasına izin vermiyor.",
+  busy: "Dosya şu anda başka bir program tarafından değiştiriliyor. Güncelleme sürüyorsa bitmesini bekleyin.",
+  not_a_file: "Bu bir dosya değil.",
+  not_executable: "Bu dosya bir Windows uygulaması değil.",
+  app_alias: "Bu yalnızca bir Microsoft Store kısayolu. Uygulamanın asıl .exe dosyasını seçin.",
+  cloud_only: "Dosya yalnızca bulutta duruyor. Önce bu bilgisayara indirin.",
+  too_large: "Dosya 512 MB'tan büyük olduğu için denetlenemiyor.",
+  redirected: "Dosyanın konumu artık başka bir yere yönleniyor.",
+  unsupported_volume: "Bu sürücüdeki dosyalar denetlenemiyor. Uygulama NTFS biçimli bir sürücüde olmalı.",
+  read_failed: "Dosya veya imzası şu anda denetlenemiyor.",
+  duplicate: "Bu uygulama listede iki kez var.",
+  invalid_signer: "Kayıttaki imzacı geçersiz. Uygulamayı kaldırıp yeniden ekleyin.",
+  invalid_hash: "Kayıttaki dosya özeti geçersiz. Uygulamayı kaldırıp yeniden ekleyin.",
+};
+const fileError = (code: string) => fileErrors[code] ?? "Dosya denetlenemedi.";
+const maxApps = 16;
 let latest: Snapshot | undefined;
 let testing = false;
 let reporting = false;
@@ -92,12 +129,47 @@ function disable(id: string, disabled: boolean) {
   }
 }
 document.addEventListener("focusin", () => { unfocused = undefined; });
-/** Enabled targets as a sentence start, such as "Discord, Roblox ve tarayıcılar". */
-function targets({discord, roblox, browsers}: Preferences["profiles"]) {
-  const names = [discord && "Discord", roblox && "Roblox", browsers && "tarayıcılar"].filter(name => name !== false);
-  const last = names.pop() ?? "";
-  const text = names.length ? `${names.join(", ")} ve ${last}` : last;
-  return text.charAt(0).toLocaleUpperCase("tr") + text.slice(1);
+/** Text of a file or certificate, with the characters made visible that would change its reading direction. */
+const plain = (text: string) => text.replace(/[\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "\ufffd");
+const fileName = (path: string) => plain(path.slice(path.lastIndexOf("\\") + 1));
+const samePath = (a: App, b: App) => a.path.toLowerCase() === b.path.toLowerCase();
+const sameFile = (a: App, b: App) => a.path === b.path && a.signer === b.signer && a.sha256 === b.sha256;
+/** Profiles that protection covers. Own applications count once one of them is enabled. */
+function isTarget({profiles, custom_apps}: Preferences, profile: Profile) {
+  return profiles[profile] && (profile !== "custom" || custom_apps.some(app => app.enabled));
+}
+
+type Tone = "" | "success" | "warning";
+/** False for an engine that only watches. */
+const bypasses = ({mode, config}: Snapshot) => mode === "active" && config?.tcp_enabled !== false;
+function appStatus({state, detail}: AppStatus, active: boolean): [Tone, string] {
+  switch (state) {
+    case "active": return active ? ["success", "Çalışıyor, korunuyor"] : ["warning", "Çalışıyor, yalnızca izleniyor"];
+    case "changed": return ["warning", detail ? fileError(detail) : "Dosya onayınızdan sonra değişti. Yeniden onaylamanız gerekiyor."];
+    case "missing": return ["warning", "Dosya bulunamadı. Uygulama başka bir klasöre taşındıysa yeniden ekleyin."];
+    case "invalid": return ["warning", fileError(detail ?? "")];
+    default: return detail === "checking" ? ["", "Dosya denetleniyor…"] : detail ? ["warning", fileError(detail)] : ["", "Çalışmıyor"];
+  }
+}
+/** Whether a target is running and protected, in a few words. */
+function targetStatus(snapshot: Snapshot, profile: Profile): [Tone, string] {
+  if (snapshot.engine_state === "starting" || snapshot.engine_state === "stopping") return ["", "Bekleniyor…"];
+  if (snapshot.engine_state !== "running") {
+    // Without the engine only Discord is looked for.
+    return profile === "discord" && (snapshot.stats?.active_discord_processes ?? 0) > 0 ? ["warning", "Çalışıyor, korunmuyor"] : ["", "Koruma kapalı"];
+  }
+  const counters = snapshot.profiles?.[profile];
+  if (!counters) return ["", "Durum alınıyor…"];
+  const active = bypasses(snapshot);
+  if (profile === "custom") {
+    const apps = snapshot.custom_apps ?? [];
+    if (apps.some(app => app.state === "changed")) return ["warning", "Yeniden onay gerekiyor"];
+    if (apps.some(app => app.state === "missing" || app.state === "invalid")) return ["warning", "Dosya sorunu var"];
+    const count = apps.filter(app => app.state === "active").length;
+    if (count > 1) return active ? ["success", `${count} uygulama korunuyor`] : ["warning", `${count} uygulama izleniyor`];
+    if (count === 0) return ["", apps.some(app => app.detail === "checking") ? "Denetleniyor…" : "Çalışmıyor"];
+  } else if (counters.processes === 0) return ["", "Çalışmıyor"];
+  return active ? ["success", "Çalışıyor, korunuyor"] : ["warning", "Çalışıyor, izleniyor"];
 }
 
 function banner() {
@@ -129,9 +201,12 @@ function controls() {
   disable("update-install", stage !== "idle");
   disable("update-check", stage !== "idle");
   setText("update-check-label", stage === "checking" ? "Denetleniyor…" : "Güncellemeleri denetle");
-  const noTarget = !element("profile-options").querySelector("input:checked");
+  const noTarget = !!formBase && !profileNames.some(([profile]) => isTarget(formTargets(), profile));
+  disable("app-add", choosing || pending || apps.length >= maxApps);
+  setText("app-add-label", choosing ? "Uygulama denetleniyor…" : apps.length >= maxApps ? `En fazla ${maxApps} uygulama eklenebilir` : "Uygulama ekle");
+  for (const node of element("app-list").querySelectorAll<HTMLButtonElement>(".app-renew")) node.disabled = choosing || pending;
   disable("save", pending || installing || !latest || noTarget);
-  element("profile-hint").hidden = !formBase || !noTarget;
+  element("profile-hint").hidden = !noTarget;
 }
 function renderUpdate({stage, version, percent, error}: Snapshot["update"]) {
   const busy = stage === "downloading" || stage === "installing";
@@ -150,8 +225,8 @@ function renderUpdate({stage, version, percent, error}: Snapshot["update"]) {
 }
 function currentTestKey() {
   if (!latest) return "";
-  const {profiles, engine, tcp_strategy} = latest.settings;
-  return JSON.stringify([latest.engine_state === "running", profiles, engine, tcp_strategy]);
+  const {profiles, custom_apps, engine, tcp_strategy} = latest.settings;
+  return JSON.stringify([latest.engine_state === "running", profiles, custom_apps, engine, tcp_strategy]);
 }
 function testRow(title: string, tone: string, result: string, hint: string) {
   const row = document.createElement("li");
@@ -178,12 +253,15 @@ function showTest(note: string, result?: TestResult) {
   // The same advice for every target is given once.
   const shared = profiles.length > 1 && profiles.every(item => hintOf(item) === hintOf(profiles[0])) ? hintOf(profiles[0]) : "";
   setText("test-note", note || shared);
-  const names = {discord: "Discord", roblox: "Roblox"};
+  const names = Object.fromEntries(profileNames);
   const list = profiles.map(item => {
     const [tone, text] = outcomeText[item.outcome];
     return testRow(names[item.id], tone, text, shared ? "" : hintOf(item));
   });
-  if (result && latest?.settings.profiles.browsers) list.push(testRow("Tarayıcılar", "", "Teste dahil değil", ""));
+  const settings = latest?.settings;
+  if (result && settings) {
+    for (const [profile, name] of profileNames.slice(2)) if (isTarget(settings, profile)) list.push(testRow(name, "", "Teste dahil değil", ""));
+  }
   element("test-results").replaceChildren(...list);
   const offer = result?.suggestion;
   element("test-offer").hidden = !offer;
@@ -199,6 +277,105 @@ function hideTest() {
   testResult = undefined;
   element("test").hidden = true;
 }
+
+const tiles = profileNames.map(([profile, name]) => {
+  const item = document.createElement("li");
+  const tile = document.createElement("button");
+  tile.type = "button";
+  tile.className = "target";
+  tile.setAttribute("aria-haspopup", "dialog");
+  const text = document.createElement("span");
+  const title = document.createElement("strong");
+  title.textContent = name;
+  const status = document.createElement("span");
+  status.id = `target-${profile}`;
+  status.className = "presence";
+  text.append(title, status);
+  tile.append(text, icon("i-next"));
+  tile.onclick = () => openDetail(profile);
+  item.append(tile);
+  element("target-list").append(item);
+  return {profile, item, status: status.id};
+});
+function icon(name: string) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#${name}`);
+  svg.append(use);
+  return svg;
+}
+function paragraph(text: string) {
+  const node = document.createElement("p");
+  node.textContent = text;
+  return node;
+}
+
+const detail = element<HTMLDialogElement>("detail");
+let detailProfile: Profile | undefined;
+let detailKey = "";
+function detailTexts(snapshot: Snapshot, profile: Profile) {
+  const texts: string[] = [];
+  const counters = snapshot.profiles?.[profile];
+  const running = snapshot.engine_state === "running" && counters !== undefined;
+  if (profile === "browsers") texts.push("Desteklenen tarayıcılarda bütün siteler dahildir.");
+  if (profile === "custom") texts.push("Bu uygulamaların yalnızca Discord ve Roblox adreslerine giden bağlantıları etkilenir.");
+  if (!running) {
+    // While a restart is pending the power button would cancel it.
+    if (snapshot.restart_pending) texts.push("Koruma birazdan yeniden başlatılacak.");
+    else if (snapshot.engine_state === "stopped" || snapshot.engine_state === "error") texts.push("Korumak için ana ekrandaki güç düğmesine basın.");
+    return texts;
+  }
+  if (!bypasses(snapshot)) texts.push("Motor bağlantıları yalnızca izliyor, engelleri aşmıyor.");
+  const open = counters.tcp_flows + counters.udp_flows;
+  if (open > 0) texts.push(`Şu anda ${number.format(open)} açık bağlantı var.`);
+  if (counters.modified_connections > 0) texts.push(`Koruma açıldığından beri ${number.format(counters.modified_connections)} bağlantı engele takılmaması için işlendi.`);
+  if (counters.dns_fixes) texts.push(`Engellenen adresler ${number.format(counters.dns_fixes)} kez düzeltildi.`);
+  if (profile !== "custom" && counters.processes === 0) texts.push("Açtığınızda kendiliğinden korunur.");
+  return texts;
+}
+function renderDetail() {
+  if (!latest || !detailProfile || !detail.open) return;
+  const profile = detailProfile;
+  if (!isTarget(latest.settings, profile)) { detail.close(); return; }
+  const [tone, status] = targetStatus(latest, profile);
+  const texts = detailTexts(latest, profile);
+  const states = latest.engine_state === "running" ? latest.custom_apps ?? [] : [];
+  const list = profile !== "custom" ? [] : latest.settings.custom_apps.filter(app => app.enabled).map(app => {
+    const state = states.find(item => item.path === app.path);
+    return {name: fileName(app.path), status: state ? appStatus(state, bypasses(latest!)) : ["", ""] as [Tone, string]};
+  });
+  const key = JSON.stringify([profile, tone, status, texts, list]);
+  if (key === detailKey) return;
+  detailKey = key;
+  setText("detail-title", profileNames.find(([id]) => id === profile)?.[1] ?? "");
+  setText("detail-status", status);
+  element("detail-status").dataset.tone = tone;
+  element("detail-text").replaceChildren(...texts.map(paragraph));
+  element("detail-apps").replaceChildren(...list.map(({name, status: [tone, text]}) => {
+    const item = document.createElement("li");
+    const title = document.createElement("strong");
+    title.textContent = name;
+    item.append(title);
+    if (text) {
+      const line = document.createElement("span");
+      line.className = "presence";
+      line.dataset.tone = tone;
+      line.textContent = text;
+      item.append(line);
+    }
+    return item;
+  }));
+  element("detail-settings").hidden = profile !== "custom";
+}
+function openDetail(profile: Profile) {
+  detailProfile = profile;
+  detailKey = "";
+  detail.showModal();
+  renderDetail();
+}
+
 function render(snapshot: Snapshot) {
   if (latest && latest.revision > snapshot.revision) return;
   const prevWarning = latest?.ui_error || latest?.last_error || latest?.ui_warning || latest?.last_warning;
@@ -209,7 +386,7 @@ function render(snapshot: Snapshot) {
   const [title, subtitle] = snapshot.restart_pending ? restartText : phaseText[phase];
   document.body.dataset.state = phase;
   setText("state-title", title);
-  setText("subtitle", running ? `${targets(snapshot.settings.profiles)} için açık.` : subtitle);
+  setText("subtitle", subtitle);
   const action = snapshot.restart_pending ? "Yeniden başlatmayı iptal et"
     : running ? "Korumayı durdur" : phase === "error" ? "Yeniden dene" : phase === "stopped" ? "Korumayı başlat" : title;
   button("power").setAttribute("aria-label", action);
@@ -223,9 +400,18 @@ function render(snapshot: Snapshot) {
   element("uptime").textContent = !running ? "—" : [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map(n => String(n).padStart(2, "0")).join(":");
   element("dns-value").textContent = !running ? "—" : number.format((stats?.dns_queries_fixed ?? 0) + (stats?.dns_poison_replaced ?? 0));
-  const online = (stats?.active_discord_processes ?? 0) > 0;
-  setText("presence", (online ? "Çalışıyor" : "Çalışmıyor") + (snapshot.settings.profiles.discord ? "" : " · Hedeflerde kapalı"));
-  element("presence").classList.toggle("online", online);
+  const {discord, roblox} = snapshot.settings.profiles;
+  setText("ping-label", discord ? "Discord ping" : roblox ? "Roblox ping" : "Ping");
+  for (const {profile, item, status} of tiles) {
+    item.hidden = !isTarget(snapshot.settings, profile);
+    const [tone, text] = targetStatus(snapshot, profile);
+    setText(status, text);
+    element(status).dataset.tone = tone;
+  }
+  renderDetail();
+  rebase();
+  renderAppStates();
+  renderLearning(snapshot);
   element("app-version").textContent = `v${snapshot.app_version}`;
   renderUpdate(snapshot.update);
   if (!testing && !element("test").hidden && testKey !== currentTestKey()) hideTest();
@@ -254,6 +440,7 @@ const rows = [
   ["profile-options", "profiles", "discord", "Discord", ""],
   ["profile-options", "profiles", "roblox", "Roblox (oyun ve Studio)", ""],
   ["profile-options", "profiles", "browsers", "Tarayıcılar (tüm siteler)", ""],
+  ["profile-options", "profiles", "custom", "Kendi uygulamaların", ""],
   ["general-options", "general", "start_with_windows", "Windows ile başlat", ""],
   ["general-options", "general", "start_minimized", "Windows ile başlarken pencereyi gizle", ""],
   ["general-options", "general", "auto_connect_on_start", "Uygulama açılınca korumayı başlat", ""],
@@ -264,6 +451,8 @@ const rows = [
   ["network-options", "tcp_strategy", "reverse_order", "Ters sıra", "Bölünen parçaları sondan başa gönderir."],
   ["network-options", "engine", "ipv6", "IPv6", "IPv6 bağlantılarını da işler."],
   ["network-options", "engine", "dns_fix", "DNS düzeltme", "Engelli adresleri güvenli DNS ile çözer."],
+  ["network-options", "engine", "dns_learning", "Diğer internet sağlayıcılarının engel adreslerini öğren",
+    "Yalnızca başka bir internet sağlayıcısında tarayıcıdaki siteler engelli kalıyorsa açın. Birkaç sabit test adını sorgular. Aile, okul veya şirket filtresini de aşabilir."],
   ["network-options", "quic_strategy", "mode", "QUIC engelle", "Hedefleri engelin aşılabildiği TCP'ye geçirir."],
 ] as const;
 for (const [group, , key, title, hint] of rows) {
@@ -292,6 +481,185 @@ for (const [group, , key, title, hint] of rows) {
   element(group).append(label);
 }
 element("profile-options").addEventListener("change", controls);
+const learning = document.createElement("span");
+learning.className = "presence";
+element("pref-dns_learning-hint").after(learning);
+function renderLearning({engine_state, settings, dns_learning}: Snapshot) {
+  const state = engine_state === "running" && settings.engine.dns_learning === true ? dns_learning?.state : undefined;
+  const text = !dns_learning || !state || state === "disabled" ? ""
+    : state === "learned" ? `${number.format(dns_learning.learned_addresses)} engel adresi öğrenildi.`
+    : dns_learning.last_result === "manual_dns" ? "DNS sunucusunu siz seçtiğiniz için adres öğrenilmiyor."
+    : state === "idle" ? "Öğrenilecek yeni bir adres bulunmadı." : "Adresler denetleniyor…";
+  if (learning.textContent !== text) learning.textContent = text;
+  learning.dataset.tone = state === "learned" ? "success" : "";
+  learning.hidden = !text;
+}
+
+/** Applications in the open settings form. */
+let apps: App[] = [];
+/** The user is choosing an application, or its file is being read. */
+let choosing = false;
+/** The part of the settings form that decides whether there is a target. */
+function formTargets() {
+  const checked = (profile: Profile) => element<HTMLInputElement>(`pref-${profile}`).checked;
+  return {profiles: {discord: checked("discord"), roblox: checked("roblox"), browsers: checked("browsers"), custom: checked("custom")}, custom_apps: apps} as Preferences;
+}
+/** Takes over profiles that were switched in the tray while the form is open, unless the user changed them here as well. */
+function rebase() {
+  if (!latest || !formBase) return;
+  for (const [profile] of profileNames) {
+    const input = element<HTMLInputElement>(`pref-${profile}`);
+    if (input.checked === formBase.profiles[profile]) input.checked = latest.settings.profiles[profile];
+    formBase.profiles[profile] = latest.settings.profiles[profile];
+  }
+}
+const savedApp = (app: App) => latest?.settings.custom_apps.find(saved => sameFile(saved, app));
+const engineState = (app: App) => latest?.engine_state === "running" && savedApp(app) ? latest.custom_apps?.find(item => item.path === app.path) : undefined;
+/** Updates only the texts, so that nobody loses their place in the list. */
+function renderAppStates() {
+  if (!formBase) return;
+  apps.forEach((app, index) => {
+    const row = element("app-list").children[index] as HTMLElement | undefined;
+    if (!row) return;
+    const state = engineState(app);
+    const [tone, text] = !savedApp(app) ? ["warning", "Kaydettiğinizde geçerli olur."] : state ? appStatus(state, bypasses(latest!)) : ["", ""];
+    const line = row.querySelector<HTMLElement>(".presence")!;
+    if (line.textContent !== text) line.textContent = text;
+    line.dataset.tone = tone;
+    line.hidden = !text;
+    row.querySelector<HTMLElement>(".app-renew")!.hidden = state?.state !== "changed";
+  });
+}
+function renderApps() {
+  element("app-list").replaceChildren(...apps.map((app, index) => {
+    const row = document.createElement("li");
+    const name = document.createElement("strong");
+    name.id = `app-${index}-name`;
+    name.textContent = fileName(app.path);
+    const path = document.createElement("small");
+    path.textContent = path.title = plain(app.path);
+    const state = document.createElement("span");
+    state.className = "presence";
+    const renew = document.createElement("button");
+    renew.type = "button";
+    renew.className = "app-renew";
+    renew.textContent = "İncele ve onayla";
+    renew.setAttribute("aria-describedby", name.id);
+    renew.onclick = () => void inspect(app);
+    const text = document.createElement("div");
+    text.append(name, path, state, renew);
+    const label = document.createElement("label");
+    label.className = "app-switch";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.setAttribute("role", "switch");
+    input.setAttribute("aria-labelledby", name.id);
+    input.checked = app.enabled;
+    input.onchange = () => {
+      apps[index] = {...app, enabled: input.checked};
+      // The row keeps its place; only its handlers need the new entry.
+      app = apps[index];
+      renderAppStates();
+      controls();
+    };
+    const track = document.createElement("span");
+    track.className = "switch";
+    label.append(input, track);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "app-remove";
+    remove.title = "Listeden kaldır";
+    remove.setAttribute("aria-label", `${name.textContent} uygulamasını kaldır`);
+    remove.append(icon("i-close"));
+    remove.onclick = () => {
+      apps.splice(index, 1);
+      renderApps();
+      const next = element("app-list").querySelectorAll<HTMLButtonElement>(".app-remove")[Math.min(index, apps.length - 1)];
+      (next ?? button("app-add")).focus();
+    };
+    row.append(text, label, remove);
+    return row;
+  }));
+  // Without applications the switch would have no effect.
+  element("pref-custom").closest("label")!.hidden = apps.length === 0;
+  renderAppStates();
+  controls();
+}
+function appMessage(text: string) {
+  setText("app-message", text);
+  element("app-message").hidden = !text;
+  if (text) element("app-message").scrollIntoView({block: "nearest"});
+}
+
+const approve = element<HTMLDialogElement>("approve");
+let approved: (() => void) | undefined;
+const proof = ({signer, sha256}: App) => signer === null ? `İmzasız, dosya özeti (SHA-256): ${sha256}` : `İmzalayan: ${plain(signer)}`;
+/** Shows what the user approves. `old` is the entry that the approval replaces. */
+function askApproval({app, interpreter, launcher}: Inspection & {app: App}, old: App | undefined, accept: () => void) {
+  setText("approve-title", old ? "Bu dosya yeniden onaylansın mı?" : "Bu uygulama eklensin mi?");
+  setText("approve-name", fileName(app.path));
+  setText("approve-path", plain(app.path));
+  element("approve-old").hidden = element("approve-old-label").hidden = !old;
+  setText("approve-old", old ? proof(old) : "");
+  setText("approve-new-label", app.signer === null ? "İmzasız: yalnızca bu dosya" : "İmzalayan");
+  setText("approve-new", app.signer === null ? `Dosya özeti (SHA-256): ${app.sha256}` : plain(app.signer));
+  const notes: [string, string][] = [];
+  if (old && old.signer !== null && app.signer === null) notes.push(["warning", "Bu dosya önceden imzalıydı, artık değil. Nereden geldiğinden emin değilseniz onaylamayın."]);
+  else if (old && old.signer !== null && old.signer !== app.signer) notes.push(["warning", "İmzalayan değişti. Beklemiyorsanız onaylamayın."]);
+  if (old && old.path !== app.path) notes.push(["warning", "Dosyanın konumu değişti."]);
+  if (interpreter) notes.push(["warning", "Bu program başka betikleri çalıştırır. Onunla çalışan bütün betikler ve uygulamalar dahil olur."]);
+  if (launcher) notes.push(["warning", "Bu python.exe bir sanal ortama ait ya da yalnızca bir başlatıcı. Bağlantıları asıl python.exe kuruyorsa onu da eklemeniz gerekebilir."]);
+  notes.push(["", app.signer === null ? "Dosya her değiştiğinde, örneğin güncellendiğinde, yeniden onayınız istenir."
+    : "Bu konumdaki dosya aynı imzalayandan güncelleme alırsa yeniden onay gerekmez."]);
+  notes.push(["", "Yalnızca Discord ve Roblox adreslerine giden bağlantıları etkilenir."]);
+  element("approve-notes").replaceChildren(...notes.map(([tone, text]) => {
+    const item = document.createElement("li");
+    item.dataset.tone = tone;
+    item.textContent = text;
+    return item;
+  }));
+  setText("approve-ok", old ? "Onayla" : "Ekle");
+  approved = accept;
+  approve.showModal();
+}
+/** Adds an application, or approves the changed file of `changed` again. */
+async function inspect(changed?: App) {
+  const form = formBase;
+  if (choosing || !form) return;
+  choosing = true;
+  appMessage("");
+  controls();
+  try {
+    const result = await (changed ? invoke<Inspection>("inspect_app", {path: changed.path}) : invoke<Inspection | null>("choose_app"));
+    // The settings were closed in the meantime, or the user chose nothing.
+    if (formBase !== form || !result) return;
+    const {app} = result;
+    if (!app) { appMessage(fileError(result.error ?? "")); return; }
+    const old = changed ? apps.find(item => sameFile(item, changed)) : apps.find(item => samePath(item, app));
+    if (changed && !old) return;
+    if (old && sameFile(old, app)) {
+      appMessage(changed ? "Dosya, onayladığınız dosyayla aynı. Durumu birazdan kendiliğinden düzelir." : "Bu uygulama zaten listede.");
+      return;
+    }
+    askApproval({...result, app}, old, () => {
+      if (formBase !== form) return;
+      const at = old ? apps.findIndex(item => samePath(item, old)) : -1;
+      const entry = {...app, enabled: old?.enabled ?? true};
+      if (at >= 0) apps[at] = entry; else apps.push(entry);
+      apps = apps.filter(item => item === entry || !samePath(item, entry));
+      if (!old) element<HTMLInputElement>("pref-custom").checked = true;
+      renderApps();
+      const row = element("app-list").children[apps.indexOf(entry)];
+      row?.querySelector("input")?.focus();
+      row?.scrollIntoView({block: "nearest"});
+    });
+  } catch (e) {
+    if (formBase === form) appMessage(String(e));
+  } finally {
+    choosing = false;
+    controls();
+  }
+}
 
 const splits = Array.from(document.querySelectorAll<HTMLInputElement>('input[name="split"]'));
 const fakes = Array.from(document.querySelectorAll<HTMLInputElement>('input[name="fake"]'));
@@ -304,6 +672,9 @@ function openSettings() {
     const raw = (formBase[group] as Record<string, unknown>)[key];
     element<HTMLInputElement>(`pref-${key}`).checked = group === "quic_strategy" ? raw === "drop_discord_quic_443" : raw === true;
   }
+  apps = structuredClone(formBase.custom_apps);
+  renderApps();
+  appMessage("");
   element("report-result").hidden = true;
   splits.forEach(input => { input.checked = input.value === formBase?.tcp_strategy.split_mode; });
   fakes.forEach(input => { input.checked = input.value === formBase?.engine.fake_mode; });
@@ -312,7 +683,8 @@ function openSettings() {
   element("settings-panel").inert = false;
   element("dashboard").inert = true;
   document.body.classList.add("settings-open");
-  element("back").focus();
+  // The panel is still sliding in. Scrolling to it would move the whole page.
+  element("back").focus({preventScroll: true});
 }
 function closeSettings() {
   formBase = undefined;
@@ -337,6 +709,7 @@ function collect(): Preferences {
   const fake = fakes.find(input => input.checked)?.value;
   if (fake && fake !== formBase.engine.fake_mode) next.engine.fake_mode = fake;
   if (stopPolicy.value !== formBase.general.on_stop_discord_action) next.general.on_stop_discord_action = stopPolicy.value;
+  if (JSON.stringify(apps) !== JSON.stringify(formBase.custom_apps)) next.custom_apps = apps;
   return next;
 }
 /** Leaves the settings. The first attempt with unsaved changes only warns. */
@@ -364,8 +737,30 @@ async function finishSettings(command: string, args?: {settings: Preferences}) {
 button("settings-open").onclick = openSettings;
 button("back").onclick = leaveSettings;
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape") leaveSettings();
+  if (event.key === "Escape" && !document.querySelector("dialog[open]")) leaveSettings();
 });
+for (const dialog of [detail, approve]) {
+  // Everything inside is covered by the child element, so only a click beside the sheet hits the dialog itself.
+  dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+}
+button("detail-close").onclick = () => detail.close();
+detail.onclose = () => { detailProfile = undefined; };
+button("detail-settings").onclick = () => {
+  detail.close();
+  openSettings();
+  const list = element("app-list");
+  const scroll = document.querySelector(".settings-scroll")!;
+  scroll.scrollTop += list.closest("fieldset")!.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+  (list.querySelector<HTMLElement>(".app-renew:not([hidden])") ?? list.querySelector("input"))?.focus({preventScroll: true});
+};
+button("app-add").onclick = () => void inspect();
+button("approve-cancel").onclick = () => approve.close();
+button("approve-ok").onclick = () => {
+  const accept = approved;
+  approve.close();
+  accept?.();
+};
+approve.onclose = () => { approved = undefined; };
 element("settings-form").onsubmit = event => {
   event.preventDefault();
   if (button("save").disabled) return;
@@ -441,7 +836,7 @@ button("report").onclick = async () => {
   controls();
   try {
     const {file, partial} = await invoke<{file: string; partial: boolean}>("create_report");
-    showReport(`Masaüstüne kaydedildi: ${file}. ${partial ? "Bazı bölümler eklenemedi; nedeni OKU.txt dosyasında." : "Hiçbir yere gönderilmedi."}`, true);
+    showReport(`Masaüstüne kaydedildi: ${file}. ${partial ? "Bazı bölümler eklenemedi; nedeni OKU.txt dosyasında." : "sbypass dosyayı hiçbir yere göndermez; Masaüstünüz OneDrive ile eşitleniyorsa OneDrive yükleyebilir."}`, true);
   } catch (e) {
     showReport(String(e), false);
   } finally {

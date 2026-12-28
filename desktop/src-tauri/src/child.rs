@@ -1,4 +1,4 @@
-use std::{ffi::{OsStr,OsString}, io, mem::{size_of,zeroed}, os::windows::{ffi::OsStrExt,io::{AsRawHandle,FromRawHandle,OwnedHandle}},
+use std::{ffi::OsStr, io, mem::{size_of,zeroed}, os::windows::{ffi::OsStrExt,io::{AsRawHandle,FromRawHandle,OwnedHandle}},
     path::Path, process::Command, ptr::{null,null_mut}};
 use windows_sys::Win32::{Foundation::{WAIT_OBJECT_0,WAIT_TIMEOUT},
     System::{JobObjects::*, Threading::*}};
@@ -16,6 +16,28 @@ impl Drop for Attributes {
 }
 
 fn wide(s: &OsStr) -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() }
+
+/// Adds a quoted argument that the C runtime of the engine reads back unchanged.
+fn append(line: &mut Vec<u16>, argument: &OsStr) -> io::Result<()> {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    if !line.is_empty() { line.push(b' ' as u16); }
+    line.push(QUOTE);
+    let mut backslashes = 0;
+    for unit in argument.encode_wide() {
+        match unit {
+            0 => return Err(io::Error::new(io::ErrorKind::InvalidInput,"Geçersiz motor parametresi.")),
+            BACKSLASH => backslashes += 1,
+            // Backslashes only have a meaning in front of a quote: they are doubled there, and one more escapes the quote.
+            QUOTE => { line.extend(std::iter::repeat_n(BACKSLASH,backslashes + 1)); backslashes = 0; }
+            _ => backslashes = 0,
+        }
+        line.push(unit);
+    }
+    line.extend(std::iter::repeat_n(BACKSLASH,backslashes));
+    line.push(QUOTE);
+    Ok(())
+}
 
 impl Child {
     pub fn spawn(command: &Command, directory: &Path) -> io::Result<Self> {
@@ -45,24 +67,16 @@ impl Child {
             return Err(io::Error::last_os_error());
         }
 
-        let mut line = OsString::new();
-        for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
-            // Our arguments are fixed flags, validated enum values and filenames. Quote every argument
-            // and reject values that could change a quoted Windows command-line boundary.
-            if arg.encode_wide().any(|c| c == 0 || c == 34) || arg.encode_wide().last() == Some(92) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput,"Geçersiz motor parametresi."));
-            }
-            if !line.is_empty() { line.push(" "); }
-            line.push("\"");
-            line.push(arg);
-            line.push("\"");
-        }
+        // Nothing can be escaped in the program name, which comes first. As a file name it needs no escapes.
+        let mut line = Vec::new();
+        for arg in std::iter::once(command.get_program()).chain(command.get_args()) { append(&mut line,arg)?; }
+        line.push(0);
         let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.lpAttributeList = list;
         let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
-        if unsafe { CreateProcessW(wide(command.get_program()).as_ptr(),wide(&line).as_mut_ptr(),
+        if unsafe { CreateProcessW(wide(command.get_program()).as_ptr(),line.as_mut_ptr(),
             null(),null(),0,CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,null(),wide(directory.as_os_str()).as_ptr(),
             &startup.StartupInfo,&mut info) } == 0 {
             return Err(io::Error::last_os_error());
@@ -94,5 +108,32 @@ impl Child {
             WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
             _ => Err(io::Error::last_os_error()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
+
+    #[test]
+    fn arguments_are_read_back_unchanged() {
+        let arguments = ["C:\\Program Files\\sbypass\\engine.exe","","--profiles","OOO \"Örnek\"","\"","a\\","a\\\\","a\\\"b","a\\\\\" --active \"",
+            "\\\\\"","a b\tc","%PATH% ^&|<>","C:\\Şık İş\\a.exe"];
+        let mut line = Vec::new();
+        for argument in arguments { append(&mut line,OsStr::new(argument)).unwrap(); }
+        line.push(0);
+        let mut count = 0;
+        let list = unsafe { CommandLineToArgvW(line.as_ptr(),&mut count) };
+        assert!(!list.is_null());
+        let read: Vec<_> = (0..count as usize).map(|i| unsafe {
+            let text = *list.add(i);
+            let length = (0..).take_while(|n| *text.add(*n) != 0).count();
+            OsString::from_wide(std::slice::from_raw_parts(text,length))
+        }).collect();
+        unsafe { LocalFree(list.cast()); }
+        assert_eq!(read,arguments);
+        assert!(append(&mut Vec::new(),OsStr::new("a\0b")).is_err());
     }
 }

@@ -1,3 +1,4 @@
+mod apps;
 mod autostart;
 mod child;
 mod conntest;
@@ -81,6 +82,8 @@ struct Shared {
     test_cancelled: AtomicBool,
     /// The last connection test the user asked for, for the error report.
     last_test: std::sync::Mutex<Value>,
+    /// The user is choosing an application, or the engine is reading its file.
+    inspecting: AtomicBool,
     /// An error report is being written.
     reporting: AtomicBool,
     last_report: std::sync::Mutex<Option<PathBuf>>,
@@ -201,6 +204,14 @@ impl Runtime {
         value
     }
 }
+
+/// True until dropped.
+struct Flag<'a>(&'a AtomicBool);
+impl<'a> Flag<'a> {
+    /// `None` when the flag is taken.
+    fn take(flag: &'a AtomicBool) -> Option<Self> { (!flag.swap(true,Ordering::AcqRel)).then_some(Self(flag)) }
+}
+impl Drop for Flag<'_> { fn drop(&mut self) { self.0.store(false,Ordering::Release); } }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T,String> + Send + 'static) -> Result<T,String> {
     tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
@@ -395,6 +406,7 @@ async fn save_op(app: &AppHandle, next: Value) -> Action {
         rt.unsettled = rt.child.is_some();
         rt.files.log("INFO","Ayarlar kaydedildi.",&rt.prefs);
         rt.publish(app);
+        tray::sync(app,&rt.prefs);
         (restart, rt.child.as_ref().map(Engine::pipe), rt.effective())
     };
     if restart {
@@ -475,15 +487,16 @@ async fn poll(app: &AppHandle) {
             Some(Err(e)) => { rt.error = e; rt.publish(app); return; }
             Some(Ok(None)) if rt.phase == Phase::Running => {
                 let measure = rt.ping.is_none() || rt.polls.wrapping_add(1) % 3 == 0;
-                rt.child.as_ref().map(|child| (rt.generation, child.pipe(), measure))
+                let target = if measure { ping::target(&rt.prefs) } else { None };
+                rt.child.as_ref().map(|child| (rt.generation, child.pipe(), target))
             }
             _ => None,
         }
     };
     if let Some(message) = lost { toast(app,message).await; }
-    if let Some((generation, pipe, measure)) = probe {
+    if let Some((generation, pipe, target)) = probe {
         let live = pipe.request(json!({"cmd":"get_status"})).await;
-        let measured = if live.is_ok() && measure { Some(ping::measure().await) } else { None };
+        let measured = match target { Some(target) if live.is_ok() => Some(ping::measure(target).await), _ => None };
         let mut guard = state.runtime.lock().await;
         let rt = &mut *guard;
         if rt.generation != generation || rt.phase != Phase::Running || rt.child.is_none() { return; }
@@ -580,7 +593,52 @@ async fn save_settings(app: AppHandle, settings: Value) -> Action {
     let state = app.state::<Shared>();
     let _ops = claim(state.inner()).await;
     if state.quitting.load(Ordering::Acquire) { return Err("Uygulama kapanıyor.".into()); }
+    if apps::read(&settings["custom_apps"]).1 != 0 { return Err("Kendi uygulamalarınızın listesi geçersiz olduğu için ayarlar kaydedilmedi.".into()); }
     save_op(&app,settings::normalize(&settings)).await
+}
+
+/// Switches one profile from the tray, like a change in the settings.
+async fn set_profile(app: &AppHandle, profile: &str, on: bool) -> Action {
+    let state = app.state::<Shared>();
+    let _ops = claim(state.inner()).await;
+    if state.quitting.load(Ordering::Acquire) { return Ok(()); }
+    let mut next = state.runtime.lock().await.prefs.clone();
+    if next["profiles"][profile] == on { return Ok(()); }
+    next["profiles"][profile] = json!(on);
+    if settings::validate_profiles(&next).is_err() {
+        return Err("En az bir hedef açık kalmalı. Hiçbirini istemiyorsanız korumayı durdurun.".into());
+    }
+    save_op(app,next).await
+}
+
+/// Reads the file at `path` for an approval by the user. Changes no settings.
+async fn inspect(app: &AppHandle, path: String) -> Result<Value,String> {
+    let dir = engine::directory(&app.state::<Shared>().runtime.lock().await.resources);
+    let app = app.clone();
+    blocking(move || apps::inspect(&dir,&path,&app.state::<Shared>().quitting)).await
+}
+const INSPECTING: &str = "Başka bir uygulama denetleniyor.";
+
+/// Lets the user choose an application and reads its file. `null` when the user cancelled.
+#[tauri::command]
+async fn choose_app(app: AppHandle, window: tauri::WebviewWindow) -> Result<Value,String> {
+    let state = app.state::<Shared>();
+    let _inspecting = Flag::take(&state.inspecting).ok_or(INSPECTING)?;
+    let owner = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    match blocking(move || apps::pick(owner)).await? {
+        Some(path) if !state.quitting.load(Ordering::Acquire) => inspect(&app,path).await,
+        _ => Ok(Value::Null),
+    }
+}
+
+/// Reads the file of an approved application again, because it changed.
+#[tauri::command]
+async fn inspect_app(app: AppHandle, path: String) -> Result<Value,String> {
+    let state = app.state::<Shared>();
+    let _inspecting = Flag::take(&state.inspecting).ok_or(INSPECTING)?;
+    let known = state.runtime.lock().await.prefs["custom_apps"].as_array().into_iter().flatten().any(|app| app["path"] == path.as_str());
+    if !known { return Err("Bu uygulama listede yok.".into()); }
+    inspect(&app,path).await
 }
 #[tauri::command]
 async fn reset_settings(app: AppHandle) -> Action { save_settings(app,settings::defaults()).await }
@@ -668,17 +726,20 @@ pub fn run() {
             let (prefs,warning) = files.load();
             let connect = prefs["general"]["auto_connect_on_start"] == true;
             files.log("INFO","sbypass başlatıldı.",&prefs);
+            // Starting protection clears it from the window.
+            if !warning.is_empty() { files.log("WARNING",&warning,&prefs); }
             let update_failed = update::relaunched_after_failure();
             let before_update = update::take_marker(&mut files,&prefs,&app.package_info().version.to_string(),update_failed);
             let updates = update::Updates::load(&files,update_failed);
+            let initial = prefs.clone();
             let runtime = Runtime { files,resources:app.path().resource_dir()?,prefs,phase:Phase::Stopped,child:None,
                 status:json!({}),error:String::new(),warning,ping:None,polls:0,revision:0,generation:0,
                 monitor:fallback::Monitor::default(),strategy:None,unsettled:false,names_missing:false,restart:Restart::default(),updates };
             app.manage(Shared {latest:RwLock::new(runtime.snapshot()),runtime:Mutex::new(runtime),ops:Mutex::new(()),
                 wanted:0.into(),testing:false.into(),test_cancelled:false.into(),
-                last_test:Default::default(),reporting:false.into(),last_report:Default::default(),
+                last_test:Default::default(),inspecting:false.into(),reporting:false.into(),last_report:Default::default(),
                 loaded:false.into(),hide_notified:false.into(),quitting:false.into(),finished:false.into()});
-            tray::install(app.handle())?;
+            tray::install(app.handle(),&initial)?;
             let app = app.handle().clone();
             tauri::async_runtime::spawn(update::watch(app.clone()));
             tauri::async_runtime::spawn(conntest::watch(app.clone()));
@@ -715,7 +776,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![get_state,ui_ready,start_engine,stop_engine,toggle,save_settings,
             reset_settings,test_connection,cancel_test,launch_discord,repair_discord,open_logs_folder,create_report,open_report_folder,open_github,
-            check_update,install_update,quit_app])
+            check_update,install_update,choose_app,inspect_app,quit_app])
         .build(tauri::generate_context!());
     match application {
         Ok(app) => app.run(|app,event| {

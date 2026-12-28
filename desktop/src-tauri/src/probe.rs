@@ -79,7 +79,7 @@ fn classify(handshake: Handshake, applied: bool) -> Outcome {
 }
 
 /// An address that a public host cannot have.
-fn bogus(address: IpAddr) -> bool {
+pub fn bogus(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(ip) => ip == BLOCK_V4 || ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_broadcast()
             || ip.is_multicast() || ip.octets()[0] == 0,

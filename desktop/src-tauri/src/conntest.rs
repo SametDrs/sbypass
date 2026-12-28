@@ -5,7 +5,7 @@
 //! within moments. A test never changes the strategy of the engine: each of its connections is registered with the
 //! strategy to try. The engine gets another strategy only once that one has proven itself.
 
-use crate::{claim, engine::{self, Engine}, fallback::{self, Round, Search, Strategy, Verdict}, ipc::Pipe,
+use crate::{apps, claim, engine::{self, Engine}, fallback::{self, Round, Search, Strategy, Verdict}, ipc::Pipe,
     probe::{Outcome, Prober, Stop, Target}, Phase, Runtime, Shared};
 use serde_json::{json, Value};
 use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
@@ -35,7 +35,12 @@ fn targets(prefs: &Value) -> Vec<Target> {
 fn obstacle(running: bool, prefs: &Value) -> Option<&'static str> {
     if !running { return Some("Bağlantı testi için korumanın açık olması gerekir."); }
     if targets(prefs).is_empty() {
-        return Some("Tarayıcı profilinin sabit bir test hedefi yok. Test için Discord veya Roblox hedefini açın.");
+        let own = apps::active(prefs).next().is_some();
+        return Some(match (own,prefs["profiles"]["browsers"] == true) {
+            (true,false) => "Kendi uygulamalarınız tek başına test edilemez. Test için Discord veya Roblox hedefini de açın.",
+            (true,true) => "Tarayıcılar ve kendi uygulamalarınız tek başına test edilemez. Test için Discord veya Roblox hedefini de açın.",
+            _ => "Tarayıcı profilinin sabit bir test hedefi yok. Test için Discord veya Roblox hedefini açın.",
+        });
     }
     if prefs["engine"]["mode"] != "active" || prefs["tcp_strategy"]["enabled"] != true {
         return Some("Motor bağlantıları yalnızca izliyor. Bağlantı testi bu modda kullanılamaz.");
@@ -355,6 +360,11 @@ mod tests {
         assert_eq!(targets(&prefs),[Target::Roblox]);
         prefs["profiles"] = json!({"discord":false,"roblox":false,"browsers":true});
         assert!(obstacle(true,&prefs).unwrap().contains("Tarayıcı"));
+        prefs["profiles"] = json!({"discord":false,"roblox":false,"browsers":false,"custom":true});
+        prefs["custom_apps"] = json!([{"path":r"C:\a.exe","signer":"A","sha256":null,"enabled":true}]);
+        assert!(obstacle(true,&prefs).unwrap().starts_with("Kendi uygulamalarınız"));
+        prefs["profiles"]["browsers"] = json!(true);
+        assert!(obstacle(true,&prefs).unwrap().starts_with("Tarayıcılar ve kendi"));
     }
 
     #[test]

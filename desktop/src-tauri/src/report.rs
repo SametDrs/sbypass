@@ -1,4 +1,5 @@
-//! The error report: one ZIP file on the Desktop, without personal data. Nothing is sent anywhere.
+//! The error report: one ZIP file on the Desktop, without personal data. The app sends it nowhere, but OneDrive uploads it
+//! when it synchronizes the Desktop.
 //!
 //! The app runs elevated, but everybody with the rights of the user can change the Desktop. The file is therefore
 //! created with the rights of the user who is signed in to the Desktop, so that no link planted there can reach anything
@@ -217,9 +218,9 @@ fn parts(status: &Value, test: &Value, logs: &Path, windows: &str, redactor: Opt
 /// The archive and whether a part is missing from it.
 fn pack(mut parts: Vec<Part>, complete: bool, stamp: zip::Stamp) -> io::Result<(Vec<u8>,bool)> {
     let [year, month, day, hour, minute, _] = stamp;
-    let mut intro = format!("sbypass hata raporu\nOluşturulma: {day:02}.{month:02}.{year} {hour:02}:{minute:02}\n\nBu dosya hiçbir yere gönderilmedi. Paylaşmadan önce içine bakabilirsiniz.\n\nİçindekiler\n");
+    let mut intro = format!("sbypass hata raporu\nOluşturulma: {day:02}.{month:02}.{year} {hour:02}:{minute:02}\n\nsbypass bu dosyayı hiçbir yere göndermez. Masaüstünüz OneDrive ile eşitleniyorsa OneDrive dosyayı yükleyebilir. Paylaşmadan önce içine bakabilirsiniz.\n\nİçindekiler\n");
     for part in parts.iter().filter(|part| part.content.is_ok()) { intro += &format!("- {}: {}\n",part.name,part.about); }
-    intro += "\nÇıkarılan bilgiler\nKullanıcı ve bilgisayar adları, klasör yolları, IP ve MAC adresleri, e-posta adresleri, SID'ler, gizli anahtarlar ve ziyaret edilen site adları. Yerlerinde <yol>, <IP> veya <site> gibi işaretler durur. Discord ve Roblox test adresleri, bilinen engel sayfası ve genel DNS sunucularının adresleri kalır.\n";
+    intro += "\nÇıkarılan bilgiler\nKullanıcı ve bilgisayar adları, klasör yolları, IP ve MAC adresleri, e-posta adresleri, SID'ler, uzun kimlik numaraları, gizli anahtarlar, imzacı adları ve ziyaret edilen site adları. Yerlerinde <yol>, <IP> veya <site> gibi işaretler durur. Discord, Roblox ve bilinen tarayıcıların imzacı adları, Discord ve Roblox test adresleri, bilinen engel sayfası ve genel DNS sunucularının adresleri kalır.\n";
     let missing: Vec<_> = parts.iter().filter_map(|part| Some((part.name,part.content.as_ref().err()?))).collect();
     if !missing.is_empty() || !complete {
         intro += "\nEklenemeyen bölümler\n";
@@ -249,8 +250,10 @@ fn desktop_folder(token: HANDLE) -> io::Result<PathBuf> {
 fn real_path(file: &File) -> io::Result<PathBuf> {
     let mut path = vec![0u16;32768];
     let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(),path.as_mut_ptr(),path.len() as u32,VOLUME_NAME_NT | FILE_NAME_OPENED) } as usize;
-    if len == 0 || len >= path.len() { return Err(io::Error::last_os_error()); }
-    Ok(OsString::from_wide(&path[..len]).into())
+    match path.get(..len) {
+        Some(path) if !path.is_empty() => Ok(OsString::from_wide(path).into()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// Creates a new file directly in `folder`, never through a link and never over an existing file.
@@ -291,6 +294,7 @@ fn save(folder: &Path, stem: &str, data: &[u8]) -> io::Result<PathBuf> {
 }
 
 /// Saves with the rights of the user of `token`. They only apply to a thread of its own, which ends with them.
+/// A panic there would end the whole app (`panic = "abort"`), so `save` may only return errors: no indexing, no unwrapping.
 fn save_as(token: OwnedHandle, folder: PathBuf, stem: String, data: Vec<u8>) -> io::Result<PathBuf> {
     thread::Builder::new().spawn(move || {
         if unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) } == 0 { return Err(io::Error::last_os_error()); }
