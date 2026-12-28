@@ -1,21 +1,29 @@
 #pragma once
 
+#include "sdpi/dns_answer.hpp"
 #include "sdpi/target_profiles.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string_view>
 
 namespace discorddpi {
 
 struct EngineStatsSnapshot;
+class DnsBlockLearner;
 class EngineLog;
 
 class DnsFixer {
 public:
     using SendPacket = std::function<bool(const uint8_t*, uint32_t, const void*)>;
 
-    DnsFixer(bool enabled, EngineLog& log, ProfileSet enabled_profiles);
+    using Lookup = std::function<std::optional<dns_wire::AnswerSet>(
+        std::string_view wire_name, uint16_t type)>;
+
+    // `lookup` replaces DoH in tests.
+    DnsFixer(bool enabled, EngineLog& log, ProfileSet enabled_profiles, Lookup lookup = {});
     ~DnsFixer();
 
     void start(SendPacket send_packet);
@@ -30,11 +38,15 @@ public:
         uint32_t packet_len,
         const void* windivert_addr) noexcept;
 
-    // A true result consumes a confirmed poisoned reply, even if replacement fails.
+    // A true result consumes the reply. A reply with a built-in block address is never
+    // delivered, even if replacement fails. One with a learned address is delivered later
+    // unless DoH returns a different answer.
     [[nodiscard]] bool try_handle_response(
         const uint8_t* packet,
         uint32_t packet_len,
         const void* windivert_addr) noexcept;
+
+    [[nodiscard]] DnsBlockLearner& block_learner() noexcept;
 
     void populate_stats(EngineStatsSnapshot& stats) const noexcept;
 

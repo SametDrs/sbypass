@@ -12,11 +12,10 @@ enum class PoisonVerdict : uint8_t { Clean, Poisoned, Unparseable };
 
 [[nodiscard]] PoisonVerdict response_is_poisoned(std::span<const uint8_t> dns_message) noexcept;
 
-// True for a valid reply to an A query which states that the name does not exist. False
-// for server errors such as SERVFAIL and REFUSED, and for malformed replies.
-[[nodiscard]] bool is_nxdomain_reply(
+// True for a complete, well-formed response with this A or AAAA address in its answer section.
+[[nodiscard]] bool response_has_address(
     std::span<const uint8_t> dns_message,
-    std::string_view wire_name) noexcept;
+    std::span<const uint8_t> address) noexcept;
 
 // Shared wire readers for the guard, local queries and DoH replies.
 namespace dns_wire {
@@ -29,6 +28,7 @@ constexpr std::size_t kMaxNameSize = 255;
 
 constexpr uint16_t kTypeA = 1;
 constexpr uint16_t kTypeCname = 5;
+constexpr uint16_t kTypeAAAA = 28;
 constexpr uint16_t kTypeOpt = 41;
 constexpr uint16_t kClassIn = 1;
 constexpr uint16_t kQr = 0x8000;
@@ -72,5 +72,12 @@ bool valid_opt(const Record& record, Bytes message) noexcept;
 bool is_block_ip(Bytes address) noexcept;
 
 } // namespace dns_wire
+
+// True for a valid reply to an A (or other `type`) query which states that the name does not
+// exist. False for server errors such as SERVFAIL and REFUSED, and for malformed replies.
+[[nodiscard]] bool is_nxdomain_reply(
+    std::span<const uint8_t> dns_message,
+    std::string_view wire_name,
+    uint16_t type = dns_wire::kTypeA) noexcept;
 
 } // namespace discorddpi
