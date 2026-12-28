@@ -1,21 +1,17 @@
 #pragma once
 
+#include "sdpi/signature_verifier.hpp"
 #include "sdpi/types.hpp"
 
 #include <array>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 namespace discorddpi {
@@ -47,7 +43,7 @@ enum class AppFileError : uint8_t {
     // The file
     NotFound,
     AccessDenied,
-    Busy, // Open for writing in another process
+    Busy, // Another process denies reading, or the file changed while it was read
     NotAFile,
     NotExecutable,
     AppAlias,  // Microsoft Store alias without a file behind it
@@ -56,6 +52,7 @@ enum class AppFileError : uint8_t {
     Redirected, // The path now goes through a link
     UnsupportedVolume,
     ReadFailed,
+    SignatureUnavailable, // Windows could not check the signature now
     // No error: the first check has not finished
     Checking,
 };
@@ -77,8 +74,14 @@ struct AppInspection {
     Sha256 sha256{};
 };
 
-// Reads one file completely. Does not use WinDivert.
-[[nodiscard]] AppInspection inspect_app(std::wstring_view raw_path);
+// Checks the signature of an open file; `path` is informative. Tests replace it.
+using SignatureCheck = std::function<SignatureResult(void* file, const std::wstring& path)>;
+
+// Reads one file completely. Does not use WinDivert. Tries again for a short time if the
+// file is busy or its signature cannot be checked.
+[[nodiscard]] AppInspection inspect_app(
+    std::wstring_view raw_path,
+    const SignatureCheck& check_signature = &SignatureVerifier::verify_open_file);
 
 struct CustomAppSpec {
     std::wstring path{};
@@ -125,8 +128,13 @@ enum class CustomAppVerdict : uint8_t {
     Unknown, // The file could not be checked now; try again later
 };
 
-// A process whose image path is that of an entry. The open handle keeps Windows from
-// reusing the PID until the request is answered.
+// Value of CustomAppRequest::app: the path contains a short (8.3) name, so the worker has
+// to look up the long path before it can tell which entry is meant, if any.
+constexpr std::size_t kResolveCustomApp = static_cast<std::size_t>(-1);
+
+// A process whose image path is, or could be, that of an entry. The open handle keeps
+// Windows from reusing the PID until the request is answered. With the verdict Match,
+// `app` is always an entry and `image_path` its long path.
 struct CustomAppRequest {
     uint32_t pid{0};
     uint64_t creation_time_100ns{0};
@@ -135,42 +143,55 @@ struct CustomAppRequest {
     UniqueHandle process{};
 };
 
-// The change time also moves when a program resets the write time after a change.
+// A program can set both times to any value, the change time included. It cannot set the
+// USN, the position of the file's last record in the change journal of the volume; that is
+// 0 if the volume has no journal. Without a journal, a program that may write to the file
+// can hide a change of the same size until the engine starts again.
 struct AppFileIdentity {
     uint64_t volume{0};
     std::array<uint8_t, 16> file_id{};
     uint64_t size{0};
     int64_t write_time{0};
     int64_t change_time{0};
+    int64_t usn{0};
 
     bool operator==(const AppFileIdentity&) const noexcept = default;
 };
 
 // Checks the files of the entries on its own thread, because hashing and signature
 // checks can take seconds. A result is reused while the file keeps its identity.
+//
+// Windows offers no way to end a signature check, so stop() does not wait for the thread.
+// The thread shares ownership of everything it uses and ends after its current check.
 class CustomAppVerifier {
 public:
-    // Runs on the worker thread without any lock held.
+    // Runs on the worker thread. It must not call stop().
     using ResultCallback = std::function<void(CustomAppRequest&&, CustomAppVerdict)>;
 
     static constexpr std::size_t kMaxQueuedRequests = 256;
     static constexpr std::chrono::seconds kPollInterval{5};
+    // Pause after a file was busy or its signature could not be checked.
+    static constexpr std::chrono::seconds kRetryDelay{2};
 
-    explicit CustomAppVerifier(std::vector<CustomApp> apps, EngineLog* log = nullptr);
+    explicit CustomAppVerifier(
+        std::vector<CustomApp> apps,
+        EngineLog* log = nullptr,
+        SignatureCheck check_signature = &SignatureVerifier::verify_open_file);
     ~CustomAppVerifier();
 
     CustomAppVerifier(const CustomAppVerifier&) = delete;
     CustomAppVerifier& operator=(const CustomAppVerifier&) = delete;
 
-    // False if the thread cannot be created. Does nothing if it runs or there is no
-    // valid entry.
+    // False if the thread cannot be created, or after stop(). Does nothing if it runs or
+    // there is no valid entry.
     [[nodiscard]] bool start(ResultCallback on_result);
-    // Drops the queued requests. No callback runs after this returns.
+    // Drops the queued requests. Waits for a running callback, but never for a check. No
+    // callback runs and the log is not used after this returns.
     void stop();
 
-    [[nodiscard]] const CustomApp& app(std::size_t index) const { return apps_.at(index); }
+    [[nodiscard]] const CustomApp& app(std::size_t index) const;
 
-    // Valid entry with this path. Never touches the disk.
+    // Valid entry with this path, or kResolveCustomApp. Never touches the disk.
     [[nodiscard]] std::optional<std::size_t> find(std::wstring_view image_path) const;
 
     // Never blocks on file access. False if the worker does not run or its queue is full.
@@ -180,32 +201,8 @@ public:
     [[nodiscard]] std::vector<CustomAppStatus> file_states() const;
 
 private:
-    struct CheckedFile {
-        AppFileIdentity identity{};
-        bool matches{false};
-    };
-    struct FileState {
-        CustomAppState state{CustomAppState::NotRunning};
-        AppFileError detail{AppFileError::Checking};
-    };
-
-    void worker_loop();
-    [[nodiscard]] CustomAppVerdict check(std::size_t index, const std::wstring& path);
-    [[nodiscard]] AppFileError check_file(
-        std::size_t index, const std::wstring& path, bool& matches);
-    void publish(std::size_t index, FileState state);
-
-    const std::vector<CustomApp> apps_;
-    EngineLog* const log_;
-    ResultCallback on_result_;
-    std::vector<std::optional<CheckedFile>> checked_; // Used only by the worker
-
-    mutable std::mutex mutex_;
-    std::condition_variable wake_;
-    std::deque<CustomAppRequest> queue_;
-    std::vector<FileState> states_;
-    std::atomic<bool> running_{false};
-    std::thread worker_;
+    struct Shared;
+    const std::shared_ptr<Shared> shared_;
 };
 
 } // namespace discorddpi

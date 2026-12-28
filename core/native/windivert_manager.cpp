@@ -299,7 +299,7 @@ EngineStartResult WinDivertManager::start() {
 }
 
 void WinDivertManager::stop() {
-    // First, because its callback uses flow_tracker_.
+    // First, because its callback uses flow_tracker_. Does not wait for a file check.
     process_tracker_.stop_custom_apps();
 
     const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
@@ -512,10 +512,12 @@ void WinDivertManager::handle_verified_discord_packet(
         packet_bytes, packet_len, flow_key.protocol, flow_key.remote_port, *flow_prof);
 
     if (decision.detected_tls_client_hello) {
-        tls_client_hellos_detected_.fetch_add(1, std::memory_order_relaxed);
         flow_tracker_.record_discord_tls_hello(flow_key);
-        if (decision.sni_beyond_segment) {
-            tls_client_hellos_sni_missing_.fetch_add(1, std::memory_order_relaxed);
+        if (profile_counts_tls_hellos(*flow_prof)) {
+            tls_client_hellos_detected_.fetch_add(1, std::memory_order_relaxed);
+            if (decision.sni_beyond_segment) {
+                tls_client_hellos_sni_missing_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
 

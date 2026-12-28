@@ -327,7 +327,6 @@ void ProcessTracker::close_handle_safe(void*& h) noexcept {
 }
 
 bool ProcessTracker::start_custom_apps(CustomResolvedCallback on_resolved) {
-    stop_custom_apps();
     on_custom_resolved_ = std::move(on_resolved);
     return custom_apps_.start([this](CustomAppRequest&& request, CustomAppVerdict verdict) {
         finish_custom_request(std::move(request), verdict);
@@ -643,7 +642,7 @@ PidResolution ProcessTracker::resolve_pid(uint32_t pid) {
             remember_non_target_locked(pid, creation_time);
             return {};
         }
-        // Only the path matches so far. The file is checked on another thread, because
+        // At most the path matches so far. The file is checked on another thread, because
         // this one also handles the events of all other processes.
         CustomAppRequest request{pid, creation_time, *custom_app, std::move(exe_path), UniqueHandle(h)};
         std::unique_lock lock(mutex_);

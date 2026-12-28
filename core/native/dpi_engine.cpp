@@ -341,7 +341,7 @@ DpiDecision DpiEngine::process_discord_outbound_packet(
     }
 
     // A custom application may connect anywhere. Only a ClientHello that names a Discord
-    // or Roblox domain is changed; one whose name is not visible is only counted.
+    // or Roblox domain is changed; one whose name is not visible is only reported.
     const bool sni_allowed = profile != Profile::Custom ||
         (tls_info.has_sni && sni_in_profile(profile, std::string_view(
             static_cast<const char*>(payload_ptr) + tls_info.sni_host_offset,

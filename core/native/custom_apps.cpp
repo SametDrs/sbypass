@@ -7,14 +7,19 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <winioctl.h>
 
 #include "sdpi/custom_apps.hpp"
 #include "sdpi/engine_log.hpp"
-#include "sdpi/signature_verifier.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace discorddpi {
@@ -97,6 +102,27 @@ AppFileError read_final_path(HANDLE file, std::wstring& path) {
     return normalize_app_path(std::wstring_view(buffer).substr(4), path);
 }
 
+// 0 if the volume has no change journal. Needs no access rights.
+int64_t read_usn(HANDLE file) noexcept {
+    READ_FILE_USN_DATA versions{2, 3};
+    alignas(USN_RECORD_V3) std::array<std::byte, 1024> buffer{}; // Also holds the file name
+    DWORD size = 0;
+    if (!DeviceIoControl(file, FSCTL_READ_FILE_USN_DATA, &versions, sizeof(versions), buffer.data(),
+                         static_cast<DWORD>(buffer.size()), &size, nullptr) ||
+        size < sizeof(USN_RECORD_COMMON_HEADER)) {
+        return 0;
+    }
+    USN_RECORD_COMMON_HEADER header{};
+    std::memcpy(&header, buffer.data(), sizeof(header));
+    const std::size_t offset = header.MajorVersion == 2 ? offsetof(USN_RECORD_V2, Usn)
+                                                        : offsetof(USN_RECORD_V3, Usn);
+    int64_t usn = 0;
+    if (size >= offset + sizeof(usn)) {
+        std::memcpy(&usn, buffer.data() + offset, sizeof(usn));
+    }
+    return usn;
+}
+
 AppFileError read_identity(HANDLE file, AppFileIdentity& identity) noexcept {
     FILE_STANDARD_INFO standard{};
     FILE_BASIC_INFO basic{};
@@ -128,14 +154,15 @@ AppFileError read_identity(HANDLE file, AppFileIdentity& identity) noexcept {
     identity.size = static_cast<uint64_t>(standard.EndOfFile.QuadPart);
     identity.write_time = basic.LastWriteTime.QuadPart;
     identity.change_time = basic.ChangeTime.QuadPart;
+    identity.usn = read_usn(file);
     return identity.size > kMaxCustomAppBytes ? AppFileError::TooLarge : AppFileError::None;
 }
 
 enum class OpenMode : uint8_t {
     Look, // Attributes only; never disturbs other programs
-    // Nobody can write to, rename or replace the file while it is open. This fails if
-    // the file is already open for writing.
-    ReadLocked,
+    // Shares everything, because the update of an application must not fail while its file
+    // is read. read_app_file() notices changes instead.
+    Read,
 };
 
 // Links are followed on purpose: compressed and deduplicated files are links, too. The
@@ -149,7 +176,7 @@ AppFileError open_app_file(const std::wstring& path, OpenMode mode, OpenedFile& 
     const HANDLE file = CreateFileW(
         extended_path(path).c_str(),
         look ? FILE_READ_ATTRIBUTES : GENERIC_READ,
-        look ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE : FILE_SHARE_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
         look ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_SEQUENTIAL_SCAN,
@@ -191,12 +218,11 @@ private:
     bool ok_{false};
 };
 
-// `file` must have been opened with ReadLocked. Hashing ends early once `keep_running`
-// is false.
-AppInspection read_app_file(
+// Hashing ends early once `keep_running` is false.
+AppInspection read_content(
     const OpenedFile& file,
     bool want_hash,
-    bool want_signature,
+    const SignatureCheck* check_signature,
     const std::atomic<bool>* keep_running) {
     const auto fail = [](AppFileError error) { return AppInspection{error}; };
     AppInspection result{};
@@ -226,15 +252,75 @@ AppInspection read_app_file(
     if (want_hash && (total != file.identity.size || !hasher.finish(result.sha256))) {
         return fail(AppFileError::ReadFailed);
     }
-    if (want_signature) {
+    if (check_signature != nullptr) {
         const SignatureResult signature =
-            SignatureVerifier::verify_open_file(file.handle.get(), extended_path(file.final_path));
+            (*check_signature)(file.handle.get(), extended_path(file.final_path));
+        if (signature.unavailable) {
+            return fail(AppFileError::SignatureUnavailable);
+        }
         if (signature.signature_valid && is_valid_signer(signature.signer_subject)) {
             result.is_signed = true;
             result.signer = signature.signer_subject;
         }
     }
     return result;
+}
+
+// File times advance in steps of up to about 16 ms. A second change within the step of
+// the last one would not show in them.
+bool changed_just_now(const AppFileIdentity& identity) noexcept {
+    constexpr int64_t kMargin = 100 * 10'000; // 100 ms
+    FILETIME time{};
+    GetSystemTimePreciseAsFileTime(&time);
+    const auto now = static_cast<int64_t>(
+        (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime);
+    const auto is_near = [now](int64_t value) {
+        return value > now - kMargin && value < now + kMargin;
+    };
+    return is_near(identity.write_time) || is_near(identity.change_time);
+}
+
+// `file` must have been opened with Read. Busy if it changed in the meantime. Otherwise
+// the result describes the file with exactly `file.identity`, which can be newer than the
+// one at the time of opening.
+AppInspection read_app_file(
+    OpenedFile& file,
+    bool want_hash,
+    const SignatureCheck* check_signature,
+    const std::atomic<bool>* keep_running) {
+    for (int waits = 0; changed_just_now(file.identity); ++waits) {
+        if (waits == 4) {
+            return AppInspection{AppFileError::Busy};
+        }
+        Sleep(50);
+        if (const auto error = read_identity(file.handle.get(), file.identity);
+            error != AppFileError::None) {
+            return AppInspection{error};
+        }
+    }
+    AppInspection result = read_content(file, want_hash, check_signature, keep_running);
+    AppFileIdentity after{};
+    if (read_identity(file.handle.get(), after) != AppFileError::None || after != file.identity) {
+        return AppInspection{AppFileError::Busy};
+    }
+    return result;
+}
+
+AppInspection inspect_once(const std::wstring& path, const SignatureCheck& check_signature) {
+    // Resolve links first: Windows reports the final path for a running process.
+    OpenedFile seen;
+    if (const auto error = open_app_file(path, OpenMode::Look, seen); error != AppFileError::None) {
+        return AppInspection{error};
+    }
+    OpenedFile file;
+    if (const auto error = open_app_file(seen.final_path, OpenMode::Read, file);
+        error != AppFileError::None) {
+        return AppInspection{error};
+    }
+    if (!same_app_path(seen.final_path, file.final_path)) {
+        return AppInspection{AppFileError::Redirected};
+    }
+    return read_app_file(file, true, &check_signature, nullptr);
 }
 
 bool parse_sha256(std::wstring_view text, Sha256& out) noexcept {
@@ -285,6 +371,8 @@ const char* to_string(AppFileError error) noexcept {
     case AppFileError::Redirected: return "redirected";
     case AppFileError::UnsupportedVolume: return "unsupported_volume";
     case AppFileError::ReadFailed: return "read_failed";
+    // The app knows no separate code for this.
+    case AppFileError::SignatureUnavailable: return "read_failed";
     case AppFileError::Checking: return "checking";
     }
     return "read_failed";
@@ -350,25 +438,20 @@ bool same_app_path(std::wstring_view left, std::wstring_view right) noexcept {
                                 static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
 }
 
-AppInspection inspect_app(std::wstring_view raw_path) {
+AppInspection inspect_app(std::wstring_view raw_path, const SignatureCheck& check_signature) {
     std::wstring path;
     if (const auto error = normalize_app_path(raw_path, path); error != AppFileError::None) {
         return AppInspection{error};
     }
-    // Resolve links first: Windows reports the final path for a running process.
-    OpenedFile seen;
-    if (const auto error = open_app_file(path, OpenMode::Look, seen); error != AppFileError::None) {
-        return AppInspection{error};
+    for (int attempt = 1;; ++attempt) {
+        AppInspection result = inspect_once(path, check_signature);
+        const bool can_change = result.error == AppFileError::Busy ||
+            result.error == AppFileError::SignatureUnavailable;
+        if (!can_change || attempt == 3) {
+            return result;
+        }
+        Sleep(250);
     }
-    OpenedFile locked;
-    if (const auto error = open_app_file(seen.final_path, OpenMode::ReadLocked, locked);
-        error != AppFileError::None) {
-        return AppInspection{error};
-    }
-    if (!same_app_path(seen.final_path, locked.final_path)) {
-        return AppInspection{AppFileError::Redirected};
-    }
-    return read_app_file(locked, true, true, nullptr);
 }
 
 std::optional<std::vector<CustomApp>> parse_custom_apps(const std::vector<CustomAppSpec>& specs) {
@@ -416,98 +499,100 @@ bool custom_app_matches(const CustomApp& app, const AppInspection& file) noexcep
                          : file.sha256 == app.sha256;
 }
 
-CustomAppVerifier::CustomAppVerifier(std::vector<CustomApp> apps, EngineLog* log)
-    : apps_(std::move(apps)), log_(log), checked_(apps_.size()), states_(apps_.size()) {
-    for (std::size_t i = 0; i < apps_.size(); ++i) {
-        if (apps_[i].error != AppFileError::None) {
-            states_[i] = FileState{CustomAppState::Invalid, apps_[i].error};
+struct CustomAppVerifier::Shared {
+    struct CheckedFile {
+        AppFileIdentity identity{};
+        bool matches{false};
+    };
+    struct FileState {
+        CustomAppState state{CustomAppState::NotRunning};
+        AppFileError detail{AppFileError::Checking};
+    };
+    struct Retry {
+        AppFileError error{AppFileError::None};
+        TimePoint at{};
+    };
+
+    Shared(std::vector<CustomApp> entries, EngineLog* engine_log, SignatureCheck signature_check);
+
+    void worker_loop();
+    [[nodiscard]] CustomAppVerdict answer(CustomAppRequest& request);
+    [[nodiscard]] CustomAppVerdict check(std::size_t index, const std::wstring& path);
+    [[nodiscard]] AppFileError check_file(
+        std::size_t index, const std::wstring& path, bool& matches);
+    void publish(std::size_t index, FileState state);
+    [[nodiscard]] std::optional<std::size_t> find_exact(std::wstring_view image_path) const;
+
+    const std::vector<CustomApp> apps;
+    const SignatureCheck check_signature;
+
+    // Used only by the worker
+    std::vector<std::optional<CheckedFile>> checked;
+    std::vector<Retry> retries;
+
+    std::atomic<bool> running{false};
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<CustomAppRequest> queue;
+    std::vector<FileState> states;
+    bool stopped{false};
+
+    // The worker uses what it does not own only while it holds this mutex and `running` is
+    // true. stop() clears `running` first and then takes the mutex once. Never taken while
+    // `mutex` is held.
+    std::mutex outside_mutex;
+    EngineLog* const log;
+    ResultCallback on_result;
+};
+
+CustomAppVerifier::Shared::Shared(
+    std::vector<CustomApp> entries, EngineLog* engine_log, SignatureCheck signature_check)
+    : apps(std::move(entries)),
+      check_signature(std::move(signature_check)),
+      checked(apps.size()),
+      retries(apps.size()),
+      states(apps.size()),
+      log(engine_log) {
+    for (std::size_t i = 0; i < apps.size(); ++i) {
+        if (apps[i].error != AppFileError::None) {
+            states[i] = FileState{CustomAppState::Invalid, apps[i].error};
         }
     }
 }
 
-CustomAppVerifier::~CustomAppVerifier() {
-    stop();
-}
-
-bool CustomAppVerifier::start(ResultCallback on_result) {
-    if (worker_.joinable() || !has_valid_custom_app(apps_)) {
-        return true;
-    }
-    on_result_ = std::move(on_result);
-    running_.store(true, std::memory_order_release);
-    try {
-        worker_ = std::thread(&CustomAppVerifier::worker_loop, this);
-    } catch (const std::system_error&) {
-        running_.store(false, std::memory_order_release);
-        return false;
-    }
-    return true;
-}
-
-void CustomAppVerifier::stop() {
-    std::deque<CustomAppRequest> dropped;
-    {
-        std::lock_guard lock(mutex_);
-        running_.store(false, std::memory_order_release);
-        dropped.swap(queue_);
-    }
-    wake_.notify_all();
-    if (worker_.joinable()) {
-        worker_.join();
-    }
-}
-
-std::optional<std::size_t> CustomAppVerifier::find(std::wstring_view image_path) const {
-    for (std::size_t i = 0; i < apps_.size(); ++i) {
-        if (apps_[i].error == AppFileError::None && same_app_path(apps_[i].path, image_path)) {
+std::optional<std::size_t> CustomAppVerifier::Shared::find_exact(
+    std::wstring_view image_path) const {
+    for (std::size_t i = 0; i < apps.size(); ++i) {
+        if (apps[i].error == AppFileError::None && same_app_path(apps[i].path, image_path)) {
             return i;
         }
     }
     return std::nullopt;
 }
 
-bool CustomAppVerifier::submit(CustomAppRequest&& request) {
+void CustomAppVerifier::Shared::publish(std::size_t index, FileState state) {
     {
-        std::lock_guard lock(mutex_);
-        if (!running_.load(std::memory_order_acquire) || queue_.size() >= kMaxQueuedRequests) {
-            return false;
-        }
-        queue_.push_back(std::move(request));
-    }
-    wake_.notify_one();
-    return true;
-}
-
-std::vector<CustomAppStatus> CustomAppVerifier::file_states() const {
-    std::vector<CustomAppStatus> result;
-    result.reserve(apps_.size());
-    std::lock_guard lock(mutex_);
-    for (std::size_t i = 0; i < apps_.size(); ++i) {
-        result.push_back(CustomAppStatus{apps_[i].path, states_[i].state, states_[i].detail});
-    }
-    return result;
-}
-
-void CustomAppVerifier::publish(std::size_t index, FileState state) {
-    {
-        std::lock_guard lock(mutex_);
-        if (states_[index].state == state.state && states_[index].detail == state.detail) {
+        std::lock_guard lock(mutex);
+        if (states[index].state == state.state && states[index].detail == state.detail) {
             return;
         }
-        states_[index] = state;
+        states[index] = state;
     }
-    if (log_ != nullptr) {
+    std::lock_guard outside(outside_mutex);
+    if (log != nullptr && running.load(std::memory_order_acquire)) {
         // The path can contain the user name, so only the position is logged.
-        log_->write("custom app index={} file_state={} detail={}", index,
-                    state.state == CustomAppState::NotRunning ? "ok" : to_string(state.state),
-                    to_string(state.detail));
+        log->write("custom app index={} file_state={} detail={}", index,
+                   state.state == CustomAppState::NotRunning ? "ok" : to_string(state.state),
+                   to_string(state.detail));
     }
 }
 
-AppFileError CustomAppVerifier::check_file(
+AppFileError CustomAppVerifier::Shared::check_file(
     std::size_t index, const std::wstring& path, bool& matches) {
-    const CustomApp& app = apps_[index];
-    auto& checked = checked_[index];
+    const CustomApp& app = apps[index];
+    auto& known = checked[index];
+    auto& retry = retries[index];
 
     OpenedFile seen;
     if (const auto error = open_app_file(path, OpenMode::Look, seen); error != AppFileError::None) {
@@ -516,29 +601,36 @@ AppFileError CustomAppVerifier::check_file(
     if (!same_app_path(seen.final_path, app.path)) {
         return AppFileError::Redirected;
     }
-    if (checked && checked->identity == seen.identity) {
-        matches = checked->matches;
+    if (known && known->identity == seen.identity) {
+        matches = known->matches;
         return AppFileError::None;
     }
+    if (SteadyClock::now() < retry.at) {
+        return retry.error;
+    }
 
-    OpenedFile locked;
-    if (const auto error = open_app_file(path, OpenMode::ReadLocked, locked);
+    OpenedFile opened;
+    if (const auto error = open_app_file(path, OpenMode::Read, opened);
         error != AppFileError::None) {
         return error;
     }
-    if (!same_app_path(locked.final_path, app.path)) {
+    if (!same_app_path(opened.final_path, app.path)) {
         return AppFileError::Redirected;
     }
-    const AppInspection file = read_app_file(locked, !app.is_signed, app.is_signed, &running_);
+    const AppInspection file =
+        read_app_file(opened, !app.is_signed, app.is_signed ? &check_signature : nullptr, &running);
     if (file.error != AppFileError::None) {
+        if (file.error == AppFileError::Busy || file.error == AppFileError::SignatureUnavailable) {
+            retry = Retry{file.error, SteadyClock::now() + kRetryDelay};
+        }
         return file.error;
     }
     matches = custom_app_matches(app, file);
-    checked = CheckedFile{locked.identity, matches};
+    known = CheckedFile{opened.identity, matches};
     return AppFileError::None;
 }
 
-CustomAppVerdict CustomAppVerifier::check(std::size_t index, const std::wstring& path) {
+CustomAppVerdict CustomAppVerifier::Shared::check(std::size_t index, const std::wstring& path) {
     bool matches = false;
     AppFileError error = AppFileError::ReadFailed;
     try {
@@ -546,7 +638,7 @@ CustomAppVerdict CustomAppVerifier::check(std::size_t index, const std::wstring&
     } catch (const std::exception&) {
         // Out of memory: try again later.
     }
-    if (!running_.load(std::memory_order_acquire)) {
+    if (!running.load(std::memory_order_acquire)) {
         return CustomAppVerdict::Unknown; // The check may have been cut short.
     }
     switch (error) {
@@ -565,6 +657,7 @@ CustomAppVerdict CustomAppVerifier::check(std::size_t index, const std::wstring&
         publish(index, FileState{CustomAppState::Missing, AppFileError::None});
         return CustomAppVerdict::Unknown;
     case AppFileError::Busy:
+    case AppFileError::SignatureUnavailable:
         publish(index, FileState{CustomAppState::NotRunning, error});
         return CustomAppVerdict::Unknown;
     default:
@@ -573,44 +666,154 @@ CustomAppVerdict CustomAppVerifier::check(std::size_t index, const std::wstring&
     }
 }
 
-void CustomAppVerifier::worker_loop() {
+CustomAppVerdict CustomAppVerifier::Shared::answer(CustomAppRequest& request) {
+    if (request.app == kResolveCustomApp) {
+        try {
+            OpenedFile seen;
+            // Any error is final here: nothing suggests that the process is an entry.
+            if (open_app_file(request.image_path, OpenMode::Look, seen) != AppFileError::None) {
+                return CustomAppVerdict::Mismatch;
+            }
+            const auto index = find_exact(seen.final_path);
+            if (!index) {
+                return CustomAppVerdict::Mismatch;
+            }
+            request.app = *index;
+            request.image_path = std::move(seen.final_path);
+        } catch (const std::exception&) {
+            return CustomAppVerdict::Unknown; // Out of memory
+        }
+    }
+    return check(request.app, request.image_path);
+}
+
+void CustomAppVerifier::Shared::worker_loop() {
     std::size_t next = 0; // Next entry of the current pass over all files
     TimePoint next_pass{};
     for (;;) {
         std::optional<CustomAppRequest> request;
         {
-            std::unique_lock lock(mutex_);
+            std::unique_lock lock(mutex);
             const auto has_work = [this] {
-                return !running_.load(std::memory_order_acquire) || !queue_.empty();
+                return !running.load(std::memory_order_acquire) || !queue.empty();
             };
-            if (next == apps_.size() && !wake_.wait_until(lock, next_pass, has_work)) {
+            if (next == apps.size() && !wake.wait_until(lock, next_pass, has_work)) {
                 next = 0;
             }
-            if (!running_.load(std::memory_order_acquire)) {
+            if (!running.load(std::memory_order_acquire)) {
                 return;
             }
-            if (!queue_.empty()) {
-                request = std::move(queue_.front());
-                queue_.pop_front();
+            if (!queue.empty()) {
+                request = std::move(queue.front());
+                queue.pop_front();
             }
         }
         if (request) {
-            const auto verdict = check(request->app, request->image_path);
-            if (!running_.load(std::memory_order_acquire)) {
+            const auto verdict = answer(*request);
+            std::lock_guard outside(outside_mutex);
+            if (!running.load(std::memory_order_acquire)) {
                 return;
             }
-            on_result_(std::move(*request), verdict);
+            on_result(std::move(*request), verdict);
             continue;
         }
-        if (next < apps_.size()) {
-            if (apps_[next].error == AppFileError::None) {
-                (void)check(next, apps_[next].path);
+        if (next < apps.size()) {
+            if (apps[next].error == AppFileError::None) {
+                (void)check(next, apps[next].path);
             }
-            if (++next == apps_.size()) {
+            if (++next == apps.size()) {
                 next_pass = SteadyClock::now() + kPollInterval;
             }
         }
     }
+}
+
+CustomAppVerifier::CustomAppVerifier(
+    std::vector<CustomApp> apps, EngineLog* log, SignatureCheck check_signature)
+    : shared_(std::make_shared<Shared>(std::move(apps), log, std::move(check_signature))) {}
+
+CustomAppVerifier::~CustomAppVerifier() {
+    stop();
+}
+
+bool CustomAppVerifier::start(ResultCallback on_result) {
+    if (!has_valid_custom_app(shared_->apps)) {
+        return true;
+    }
+    {
+        std::lock_guard lock(shared_->mutex);
+        if (shared_->stopped) {
+            return false;
+        }
+        if (shared_->running.load(std::memory_order_acquire)) {
+            return true;
+        }
+        // No thread runs yet.
+        shared_->on_result = std::move(on_result);
+        shared_->running.store(true, std::memory_order_release);
+    }
+    try {
+        std::thread([shared = shared_] { shared->worker_loop(); }).detach();
+    } catch (const std::system_error&) {
+        stop();
+        return false;
+    }
+    return true;
+}
+
+void CustomAppVerifier::stop() {
+    std::deque<CustomAppRequest> dropped;
+    {
+        std::lock_guard lock(shared_->mutex);
+        shared_->stopped = true;
+        shared_->running.store(false, std::memory_order_release);
+        dropped.swap(shared_->queue);
+    }
+    shared_->wake.notify_all();
+    // Waits for a callback or log call that has already begun; see `outside_mutex`.
+    std::lock_guard outside(shared_->outside_mutex);
+    shared_->on_result = nullptr;
+}
+
+const CustomApp& CustomAppVerifier::app(std::size_t index) const {
+    return shared_->apps.at(index);
+}
+
+std::optional<std::size_t> CustomAppVerifier::find(std::wstring_view image_path) const {
+    if (const auto index = shared_->find_exact(image_path)) {
+        return index;
+    }
+    // Windows reports the path that was used to start the process. Short names that it
+    // creates always contain this character.
+    if (is_drive_path(image_path) && image_path.find(L'~') != std::wstring_view::npos &&
+        has_valid_custom_app(shared_->apps)) {
+        return kResolveCustomApp;
+    }
+    return std::nullopt;
+}
+
+bool CustomAppVerifier::submit(CustomAppRequest&& request) {
+    {
+        std::lock_guard lock(shared_->mutex);
+        if (!shared_->running.load(std::memory_order_acquire) ||
+            shared_->queue.size() >= kMaxQueuedRequests) {
+            return false;
+        }
+        shared_->queue.push_back(std::move(request));
+    }
+    shared_->wake.notify_one();
+    return true;
+}
+
+std::vector<CustomAppStatus> CustomAppVerifier::file_states() const {
+    std::vector<CustomAppStatus> result;
+    result.reserve(shared_->apps.size());
+    std::lock_guard lock(shared_->mutex);
+    for (std::size_t i = 0; i < shared_->apps.size(); ++i) {
+        result.push_back(CustomAppStatus{
+            shared_->apps[i].path, shared_->states[i].state, shared_->states[i].detail});
+    }
+    return result;
 }
 
 } // namespace discorddpi

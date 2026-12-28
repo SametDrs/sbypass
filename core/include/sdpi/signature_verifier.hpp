@@ -12,6 +12,8 @@ struct SignatureResult {
     bool signer_matched{false};
     std::wstring signer_subject{};
     uint32_t win32_status{0};
+    // The check itself failed, so nothing is known about the signature.
+    bool unavailable{false};
 };
 
 class SignatureVerifier {
@@ -23,11 +25,16 @@ public:
     // Results are cached by (normalized_path, file_size, last_write_time).
     [[nodiscard]] SignatureResult verify_file(const std::wstring& file_path) const;
 
-    // Checks an already open file, without the cache and without a required signer. The
-    // caller keeps `path` from pointing to another file during the call.
+    // Checks an already open file, without the cache and without a required signer. Both
+    // the signature and the signer come from `file`, whatever `path` points to.
     [[nodiscard]] static SignatureResult verify_open_file(
         void* file,
         const std::wstring& path);
+
+    // Whether a WinVerifyTrust status says something about the file: a valid, missing or
+    // bad signature. Otherwise Windows could not check it, and a later check can succeed.
+    // `last_error` is the value of GetLastError() right after the call.
+    [[nodiscard]] static bool is_final_status(uint32_t status, uint32_t last_error) noexcept;
 
     [[nodiscard]] const std::wstring& required_signer() const noexcept {
         return required_signer_;

@@ -54,4 +54,9 @@ constexpr ProfileSet kAllProfiles = 0b111;
 
 [[nodiscard]] bool profile_drops_quic(Profile p) noexcept;
 
+// Whether a ClientHello counts for the tls_client_hellos_* totals, from which the app
+// concludes that names are often not visible. A custom application talks to unrelated
+// sites, too, and those say nothing about Discord or Roblox.
+[[nodiscard]] bool profile_counts_tls_hellos(Profile p) noexcept;
+
 } // namespace discorddpi

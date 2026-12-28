@@ -58,6 +58,43 @@ bool equals_case_insensitive(const std::wstring& a, const std::wstring& b) noexc
     return true;
 }
 
+std::wstring certificate_display_name(PCCERT_CONTEXT cert) {
+    const DWORD chars_needed = CertGetNameStringW(
+        cert,
+        CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        0,
+        nullptr,
+        nullptr,
+        0);
+    if (chars_needed <= 1) {
+        return {};
+    }
+    std::wstring name(chars_needed, L'\0');
+    const DWORD written = CertGetNameStringW(
+        cert,
+        CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        0,
+        nullptr,
+        name.data(),
+        chars_needed);
+    name.resize(written > 1 ? written - 1 : 0);
+    return name;
+}
+
+// The signer that WinVerifyTrust has just checked.
+std::wstring verified_signer_display_name(HANDLE state) {
+    CRYPT_PROVIDER_DATA* const data = WTHelperProvDataFromStateData(state);
+    if (data == nullptr) {
+        return {};
+    }
+    const CRYPT_PROVIDER_SGNR* const signer = WTHelperGetProvSignerFromChain(data, 0, FALSE, 0);
+    if (signer == nullptr || signer->csCertChain == 0 || signer->pasCertChain == nullptr ||
+        signer->pasCertChain[0].pCert == nullptr) {
+        return {};
+    }
+    return certificate_display_name(signer->pasCertChain[0].pCert);
+}
+
 std::wstring extract_signer_display_name(const std::wstring& file_path) {
     HCERTSTORE store = nullptr;
     HCRYPTMSG msg = nullptr;
@@ -108,27 +145,7 @@ std::wstring extract_signer_display_name(const std::wstring& file_path) {
                 nullptr);
 
             if (cert != nullptr) {
-                const DWORD chars_needed = CertGetNameStringW(
-                    cert,
-                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                    0,
-                    nullptr,
-                    nullptr,
-                    0);
-                if (chars_needed > 1) {
-                    std::wstring buf(chars_needed, L'\0');
-                    const DWORD written = CertGetNameStringW(
-                        cert,
-                        CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                        0,
-                        nullptr,
-                        buf.data(),
-                        chars_needed);
-                    if (written > 1) {
-                        buf.resize(written - 1);
-                        display_name = std::move(buf);
-                    }
-                }
+                display_name = certificate_display_name(cert);
                 CertFreeCertificateContext(cert);
             }
         }
@@ -200,6 +217,11 @@ SignatureResult SignatureVerifier::verify_file_uncached(
         static_cast<HWND>(INVALID_HANDLE_VALUE),
         &policy_guid,
         &trust_data);
+    const DWORD last_error = GetLastError();
+    std::wstring verified_signer;
+    if (file != nullptr && status == ERROR_SUCCESS) {
+        verified_signer = verified_signer_display_name(trust_data.hWVTStateData);
+    }
 
     trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy_guid, &trust_data);
@@ -207,7 +229,9 @@ SignatureResult SignatureVerifier::verify_file_uncached(
     SignatureResult res{};
     res.win32_status = static_cast<uint32_t>(status);
     res.signature_valid = (status == ERROR_SUCCESS);
-    res.signer_subject = extract_signer_display_name(file_path);
+    res.unavailable = !is_final_status(static_cast<uint32_t>(status), last_error);
+    res.signer_subject =
+        file != nullptr ? std::move(verified_signer) : extract_signer_display_name(file_path);
 
     if (res.signature_valid && !required_signer.empty()) {
         res.signer_matched = equals_case_insensitive(res.signer_subject, required_signer);
@@ -220,6 +244,29 @@ SignatureResult SignatureVerifier::verify_file_uncached(
 
 SignatureResult SignatureVerifier::verify_open_file(void* file, const std::wstring& path) {
     return verify_file_uncached(path, L"", file);
+}
+
+bool SignatureVerifier::is_final_status(uint32_t status, uint32_t last_error) noexcept {
+    const auto is = [status](HRESULT code) { return status == static_cast<uint32_t>(code); };
+    if (is(TRUST_E_NOSIGNATURE)) {
+        // Also returned if the file could not be examined; see the documentation of
+        // WinVerifyTrust.
+        return last_error == static_cast<uint32_t>(TRUST_E_NOSIGNATURE) ||
+               last_error == static_cast<uint32_t>(TRUST_E_SUBJECT_FORM_UNKNOWN) ||
+               last_error == static_cast<uint32_t>(TRUST_E_PROVIDER_UNKNOWN);
+    }
+    if (is(ERROR_SUCCESS) || is(NTE_BAD_SIGNATURE) || is(NTE_BAD_ALGID)) {
+        return true;
+    }
+    if (is(TRUST_E_PROVIDER_UNKNOWN) || is(TRUST_E_ACTION_UNKNOWN) || is(TRUST_E_SYSTEM_ERROR) ||
+        is(CRYPT_E_FILE_ERROR) || is(CRYPT_E_NO_REVOCATION_CHECK) ||
+        is(CRYPT_E_REVOCATION_OFFLINE) || is(CERT_E_REVOCATION_FAILURE)) {
+        return false;
+    }
+    // 0x800B....: trust and certificate errors. 0x8009....: errors in the signature data,
+    // except 0x80090..., which are errors of the crypto provider.
+    return HRESULT_FACILITY(status) == FACILITY_CERT ||
+           (HRESULT_FACILITY(status) == FACILITY_SECURITY && (status & 0xF000u) != 0);
 }
 
 std::size_t SignatureVerifier::cache_size() const {

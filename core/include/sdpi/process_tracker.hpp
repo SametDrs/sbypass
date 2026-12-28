@@ -85,8 +85,9 @@ public:
 
     // Starts checking custom applications in the background. Until then, and after
     // stop_custom_apps(), their untracked processes are not targets. The callback runs
-    // without a lock held and never after stop_custom_apps() returns. False if the
-    // thread cannot be created.
+    // without a lock of this class held and never after stop_custom_apps() returns.
+    // Works only once. False if the thread cannot be created, or after
+    // stop_custom_apps(), which does not wait for a running file check.
     [[nodiscard]] bool start_custom_apps(CustomResolvedCallback on_resolved);
     void stop_custom_apps();
     // In entry order.

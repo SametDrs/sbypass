@@ -320,4 +320,8 @@ bool profile_drops_quic(Profile p) noexcept {
     return false;
 }
 
+bool profile_counts_tls_hellos(Profile p) noexcept {
+    return p != Profile::Custom;
+}
+
 } // namespace discorddpi

@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <wincrypt.h>
 #include <winioctl.h>
 #include "windivert.h"
 
@@ -17,6 +18,7 @@
 #include "sdpi/process_tracker.hpp"
 #include "test_support.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -24,6 +26,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -266,9 +269,12 @@ void test_inspect() {
     CHECK(SetFilePointerEx(sparse.get(), end, nullptr, FILE_BEGIN) && SetEndOfFile(sparse.get()));
     CHECK(error_of(big) == AppFileError::TooLarge);
 
-    // Somebody is writing to it.
-    const UniqueHandle writer(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                          nullptr, OPEN_EXISTING, 0, nullptr));
+    // A writer that changes nothing does not matter, but one that denies reading does.
+    UniqueHandle writer(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, 0, nullptr));
+    CHECK(error_of(path) == AppFileError::None);
+    writer.reset();
+    writer.reset(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
     CHECK(error_of(path) == AppFileError::Busy);
 }
 
@@ -304,8 +310,7 @@ void test_file_states() {
     const auto signer_lost = inspect_app(dir.file(L"signer.exe", "MZ unsigned").wstring());
     dir.file(L"changed.exe", "MZ two");
     const UniqueHandle writer(CreateFileW(busy.path.c_str(), GENERIC_WRITE,
-                                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
-                                          nullptr));
+                                          0, nullptr, OPEN_EXISTING, 0, nullptr));
     CustomAppVerifier verifier(parse_custom_apps({
         hash_entry(good), hash_entry(changed), hash_entry(busy),
         {signer_lost.path, true, L"Someone"},
@@ -359,6 +364,271 @@ void test_signed_file() {
     tampered.close();
     const auto broken = inspect_app((dir.path() / L"tampered.exe").wstring());
     CHECK(broken.error == AppFileError::None && !broken.is_signed && broken.signer.empty());
+
+    // Signature and signer come from the open file, not from whatever is at the path.
+    const auto other = dir.program(L"other.exe").wstring();
+    const UniqueHandle opened(CreateFileW(file.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                          OPEN_EXISTING, 0, nullptr));
+    const auto by_handle = SignatureVerifier::verify_open_file(opened.get(), other);
+    CHECK(by_handle.signature_valid && !by_handle.unavailable && by_handle.signer_subject == file.signer);
+    CHECK(SignatureVerifier(L"").verify_file(file.path).signer_subject == file.signer);
+}
+
+SignatureResult signed_by(const wchar_t* signer) {
+    return SignatureResult{true, true, signer, 0, false};
+}
+
+SignatureResult no_answer() {
+    return SignatureResult{false, false, {}, static_cast<uint32_t>(TRUST_E_SYSTEM_ERROR), true};
+}
+
+CustomAppRequest request_for(const std::wstring& path) {
+    CustomAppRequest request{};
+    request.image_path = path;
+    return request;
+}
+
+void test_signature_status() {
+    const auto is_final = [](HRESULT status, HRESULT last_error) {
+        return SignatureVerifier::is_final_status(
+            static_cast<uint32_t>(status), static_cast<uint32_t>(last_error));
+    };
+    CHECK(is_final(S_OK, S_OK));
+    for (const HRESULT reason : {TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_PROVIDER_UNKNOWN}) {
+        CHECK(is_final(TRUST_E_NOSIGNATURE, reason));
+    }
+    CHECK(!is_final(TRUST_E_NOSIGNATURE, HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY)));
+    CHECK(!is_final(TRUST_E_NOSIGNATURE, S_OK));
+    for (const HRESULT status : {
+             TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST,
+             TRUST_E_SUBJECT_NOT_TRUSTED, TRUST_E_CERT_SIGNATURE, TRUST_E_NO_SIGNER_CERT,
+             CERT_E_UNTRUSTEDROOT, CERT_E_EXPIRED, CERT_E_REVOKED, CERT_E_CHAINING, CRYPT_E_BAD_ENCODE,
+             CRYPT_E_ASN1_BADTAG, CRYPT_E_SECURITY_SETTINGS, NTE_BAD_SIGNATURE}) {
+        CHECK(is_final(status, status));
+    }
+    for (const HRESULT status : {
+             TRUST_E_SYSTEM_ERROR, TRUST_E_PROVIDER_UNKNOWN, TRUST_E_ACTION_UNKNOWN, CRYPT_E_FILE_ERROR,
+             CRYPT_E_REVOCATION_OFFLINE, NTE_FAIL, NTE_NO_MEMORY, E_OUTOFMEMORY, E_FAIL,
+             HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE), HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)}) {
+        CHECK(!is_final(status, status));
+    }
+}
+
+// A check that Windows never finishes must not hold up the shutdown of the engine.
+void test_stop_during_check() {
+    const TempDir dir;
+    const auto path = inspect_app(dir.file(L"slow.exe", "MZ slow").wstring()).path;
+    std::promise<void> release;
+    std::atomic<bool> blocked{false};
+    std::atomic<int> answers{0};
+    const auto alive = std::make_shared<int>(0);
+    const std::weak_ptr<int> worker_data = alive;
+    {
+        EngineLog log(dir.path() / L"engine.log");
+        CustomAppVerifier verifier(
+            parse_custom_apps({{path, true, L"Someone"}}).value(), &log,
+            [&blocked, alive, gate = release.get_future().share()](void*, const std::wstring&) {
+                blocked = true;
+                gate.wait();
+                return signed_by(L"Someone");
+            });
+        CHECK(verifier.start([&](CustomAppRequest&&, CustomAppVerdict) { ++answers; }));
+        CHECK(verifier.submit(request_for(path)));
+        CHECK(eventually([&] { return blocked.load(); }));
+        const auto begin = SteadyClock::now();
+        verifier.stop();
+        CHECK(SteadyClock::now() - begin < 1s);
+        CHECK(!verifier.submit(request_for(path)));
+        CHECK(!verifier.start([](CustomAppRequest&&, CustomAppVerdict) {}));
+        CHECK(verifier.file_states()[0].detail == AppFileError::Checking);
+    }
+    // The verifier and the log are gone. The thread still ends properly.
+    CHECK(worker_data.use_count() > 1);
+    release.set_value();
+    CHECK(eventually([&] { return worker_data.use_count() == 1; }));
+    CHECK(answers == 0);
+}
+
+// stop() may only return after a callback that has already begun.
+void test_stop_during_callback() {
+    const TempDir dir;
+    const auto file = inspect_app(dir.file(L"a.exe", "MZ a").wstring());
+    CustomAppVerifier verifier(parse_custom_apps({hash_entry(file)}).value());
+    std::atomic<int> entered{0};
+    std::atomic<int> left{0};
+    CHECK(verifier.start([&](CustomAppRequest&&, CustomAppVerdict) {
+        ++entered;
+        std::this_thread::sleep_for(200ms);
+        ++left;
+    }));
+    CHECK(verifier.submit(request_for(file.path)));
+    CHECK(verifier.submit(request_for(file.path)));
+    CHECK(eventually([&] { return entered == 1; }));
+    verifier.stop();
+    CHECK(entered == 1 && left == 1);
+}
+
+void test_change_during_check() {
+    const TempDir dir;
+    const auto path = dir.file(L"app.exe", "MZ app").wstring();
+    const auto append_to = [](const std::wstring& target) {
+        std::ofstream out(target, std::ios::binary | std::ios::app);
+        out << "x";
+        CHECK(out.good()); // Writing works while the file is read.
+    };
+    int calls = 0;
+    const auto once = inspect_app(path, [&](void*, const std::wstring&) {
+        if (++calls == 1) {
+            append_to(path);
+        }
+        return signed_by(L"Someone");
+    });
+    CHECK(once.error == AppFileError::None && calls == 2);
+    CHECK(once.sha256 == inspect_app(path).sha256);
+
+    calls = 0;
+    CHECK(inspect_app(path, [&](void*, const std::wstring&) {
+        ++calls;
+        append_to(path);
+        return signed_by(L"Someone");
+    }).error == AppFileError::Busy);
+    CHECK(calls == 3);
+
+    // An updater moves the old file away and puts a new one in its place.
+    calls = 0;
+    const auto replaced = inspect_app(path, [&](void*, const std::wstring&) {
+        if (++calls == 1) {
+            fs::rename(path, path + L".old");
+            std::ofstream(path, std::ios::binary) << "MZ new";
+            CHECK(fs::remove(path + L".old"));
+        }
+        return signed_by(L"Someone");
+    });
+    CHECK(replaced.error == AppFileError::None && calls == 2);
+    CHECK(replaced.sha256 == inspect_app(path).sha256 && replaced.sha256 != once.sha256);
+
+    // The engine does not accept the signature of a file that changed, either.
+    std::atomic<int> checks{0};
+    std::atomic<int> unknown{0};
+    std::atomic<int> matched{0};
+    CustomAppVerifier verifier(
+        parse_custom_apps({{replaced.path, true, L"Someone"}}).value(), nullptr,
+        [&](void*, const std::wstring&) {
+            if (++checks == 1) {
+                append_to(path);
+            }
+            return signed_by(L"Someone");
+        });
+    CHECK(verifier.start([&](CustomAppRequest&&, CustomAppVerdict verdict) {
+        ++(verdict == CustomAppVerdict::Match ? matched : unknown);
+        CHECK(verdict != CustomAppVerdict::Mismatch);
+        CHECK(checks > 1 || verdict == CustomAppVerdict::Unknown);
+    }));
+    CHECK(verifier.submit(request_for(replaced.path)));
+    CHECK(eventually([&] { return unknown == 1; }));
+    CHECK(verifier.file_states()[0].state == CustomAppState::NotRunning);
+    CHECK(verifier.file_states()[0].detail == AppFileError::Busy);
+    CHECK(eventually([&] {
+        (void)verifier.submit(request_for(replaced.path));
+        std::this_thread::sleep_for(20ms);
+        return matched > 0;
+    }));
+    CHECK(checks == 2);
+    verifier.stop();
+}
+
+void test_signature_retry() {
+    const TempDir dir;
+    const auto path = inspect_app(dir.file(L"app.exe", "MZ app").wstring()).path;
+    int calls = 0;
+    CHECK(inspect_app(path, [&](void*, const std::wstring&) {
+        return ++calls == 1 ? no_answer() : signed_by(L"Someone");
+    }).signer == L"Someone");
+    CHECK(inspect_app(path, [](void*, const std::wstring&) { return no_answer(); }).error ==
+          AppFileError::SignatureUnavailable);
+
+    std::atomic<int> checks{0};
+    std::atomic<int> matched{0};
+    std::atomic<int> refused{0};
+    CustomAppVerifier verifier(
+        parse_custom_apps({{path, true, L"Someone"}}).value(), nullptr,
+        [&](void*, const std::wstring&) {
+            return ++checks == 1 ? no_answer() : signed_by(L"Someone");
+        });
+    const auto begin = SteadyClock::now();
+    CHECK(verifier.start([&](CustomAppRequest&&, CustomAppVerdict verdict) {
+        matched += verdict == CustomAppVerdict::Match;
+        refused += verdict == CustomAppVerdict::Mismatch;
+    }));
+    CHECK(eventually([&] {
+        return verifier.file_states()[0].detail == AppFileError::SignatureUnavailable;
+    }));
+    CHECK(verifier.file_states()[0].state == CustomAppState::NotRunning);
+    // Asking again and again does not repeat the check before the pause is over.
+    CHECK(eventually([&] {
+        (void)verifier.submit(request_for(path));
+        std::this_thread::sleep_for(20ms);
+        return matched > 0;
+    }));
+    CHECK(SteadyClock::now() - begin >= CustomAppVerifier::kRetryDelay);
+    CHECK(checks == 2 && refused == 0);
+    verifier.stop();
+
+    // A bad signature is an answer, so it is checked only once.
+    checks = 0;
+    CustomAppVerifier bad(
+        parse_custom_apps({{path, true, L"Someone"}}).value(), nullptr,
+        [&](void*, const std::wstring&) {
+            ++checks;
+            return SignatureResult{false, false, {}, static_cast<uint32_t>(TRUST_E_BAD_DIGEST), false};
+        });
+    refused = 0;
+    CHECK(bad.start([&](CustomAppRequest&&, CustomAppVerdict verdict) {
+        refused += verdict == CustomAppVerdict::Mismatch;
+    }));
+    CHECK(bad.submit(request_for(path)) && bad.submit(request_for(path)));
+    CHECK(eventually([&] { return refused == 2; }));
+    CHECK(checks == 1 && bad.file_states()[0].state == CustomAppState::Changed);
+}
+
+// A program can set all file times back, but not the change journal.
+void test_times_set_back() {
+    const TempDir dir;
+    const auto file = inspect_app(dir.file(L"app.exe", "MZ one").wstring());
+    const UniqueHandle writer(CreateFileW(file.path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                          OPEN_EXISTING, 0, nullptr));
+    READ_FILE_USN_DATA versions{2, 3};
+    alignas(8) std::array<uint8_t, 1024> record{};
+    DWORD size = 0;
+    if (!DeviceIoControl(writer.get(), FSCTL_READ_FILE_USN_DATA, &versions, sizeof(versions), record.data(),
+                         static_cast<DWORD>(record.size()), &size, nullptr) ||
+        reinterpret_cast<const USN_RECORD_V2*>(record.data())->Usn == 0) {
+        std::cout << "[SKIP] custom_app_times_set_back: the volume has no change journal\n";
+        return;
+    }
+    CustomAppVerifier verifier(parse_custom_apps({hash_entry(file)}).value());
+    std::atomic<int> matched{0};
+    std::atomic<int> refused{0};
+    CHECK(verifier.start([&](CustomAppRequest&&, CustomAppVerdict verdict) {
+        matched += verdict == CustomAppVerdict::Match;
+        refused += verdict == CustomAppVerdict::Mismatch;
+    }));
+    CHECK(verifier.submit(request_for(file.path)));
+    CHECK(eventually([&] { return matched == 1; }));
+
+    FILE_BASIC_INFO before{};
+    FILE_BASIC_INFO after{};
+    DWORD written = 0;
+    CHECK(GetFileInformationByHandleEx(writer.get(), FileBasicInfo, &before, sizeof(before)));
+    CHECK(WriteFile(writer.get(), "MZ two", 6, &written, nullptr) && written == 6);
+    CHECK(SetFileInformationByHandle(writer.get(), FileBasicInfo, &before, sizeof(before)));
+    CHECK(GetFileInformationByHandleEx(writer.get(), FileBasicInfo, &after, sizeof(after)));
+    CHECK(before.ChangeTime.QuadPart == after.ChangeTime.QuadPart &&
+          before.LastWriteTime.QuadPart == after.LastWriteTime.QuadPart);
+    CHECK(verifier.submit(request_for(file.path)));
+    CHECK(eventually([&] { return matched + refused == 2; }));
+    CHECK(refused == 1);
 }
 
 FlowKey flow_key(uint8_t protocol, uint16_t local_port) {
@@ -458,6 +728,36 @@ void test_ui_and_stop() {
     CHECK(!tracker.resolve_pid(other.pid()).pending);
 }
 
+// Windows reports the path that was used to start the process.
+void test_short_path() {
+    const TempDir dir;
+    const auto file = inspect_app(dir.program(L"long program name.exe").wstring());
+    const auto other = dir.program(L"another program name.exe");
+    const auto short_path = [](const std::wstring& path) {
+        std::wstring result(32768, L'\0');
+        result.resize(GetShortPathNameW(path.c_str(), result.data(), static_cast<DWORD>(result.size())));
+        return result;
+    };
+    const auto short_name = short_path(file.path);
+    if (short_name.find(L'~') == std::wstring::npos) {
+        std::cout << "[SKIP] custom_app_short_path: the volume creates no short names\n";
+        return;
+    }
+    ProcessTracker tracker(tracker_config({hash_entry(file)}));
+    CHECK(tracker.start_custom_apps({}));
+    const SuspendedProcess process(short_name);
+    const SuspendedProcess unrelated(short_path(other.wstring()));
+    CHECK(tracker.resolve_pid(process.pid()).pending);
+    CHECK(eventually([&] { return !tracker.resolve_pid(process.pid()).pending; }));
+    const auto identity = tracker.classify_pid(process.pid());
+    CHECK(identity && identity->profile == Profile::Custom && identity->exe_path == file.path);
+    CHECK(tracker.custom_app_statuses()[0].state == CustomAppState::Active);
+    CHECK(eventually([&] { return !tracker.resolve_pid(unrelated.pid()).pending; }));
+    CHECK(!tracker.is_discord_pid(unrelated.pid()));
+    CHECK(!tracker.resolve_pid(unrelated.pid()).pending); // Remembered as no target
+    tracker.stop_custom_apps();
+}
+
 void put_u16(Bytes& out, std::size_t value) {
     out.push_back(static_cast<uint8_t>(value >> 8));
     out.push_back(static_cast<uint8_t>(value));
@@ -526,7 +826,7 @@ void test_sni_gate() {
     }
     CHECK(sni_for_log(Profile::Custom, "example.com") == "<hidden>");
 
-    // The name lies in a later segment: unchanged, but counted.
+    // The name lies in a later segment: unchanged, but reported.
     auto cut = hello_packet("discord.com", 1000);
     cut.resize(600);
     cut[2] = 600 >> 8;
@@ -534,6 +834,12 @@ void test_sni_gate() {
     const auto missing = decide(cut, Profile::Custom);
     CHECK(missing.action == DpiAction::PassthroughUnchanged && missing.segments.empty());
     CHECK(missing.detected_tls_client_hello && missing.sni_beyond_segment);
+
+    // Such a ClientHello can be for any site, so the totals leave this profile out.
+    CHECK(!profile_counts_tls_hellos(Profile::Custom));
+    for (const auto profile : {Profile::Discord, Profile::Roblox, Profile::Browser}) {
+        CHECK(profile_counts_tls_hellos(profile));
+    }
 
     CHECK(!profile_drops_quic(Profile::Custom));
     CHECK(decide(Bytes(60), Profile::Custom, kUdp).action == DpiAction::PassthroughUnchanged);
@@ -615,6 +921,13 @@ struct Registrar {
         sbypass_test::register_test("custom_app_link_in_path", &test_link_in_path);
         sbypass_test::register_test("custom_app_file_states", &test_file_states);
         sbypass_test::register_test("custom_app_signed_file", &test_signed_file);
+        sbypass_test::register_test("custom_app_signature_status", &test_signature_status);
+        sbypass_test::register_test("custom_app_stop_during_check", &test_stop_during_check);
+        sbypass_test::register_test("custom_app_stop_during_callback", &test_stop_during_callback);
+        sbypass_test::register_test("custom_app_change_during_check", &test_change_during_check);
+        sbypass_test::register_test("custom_app_signature_retry", &test_signature_retry);
+        sbypass_test::register_test("custom_app_times_set_back", &test_times_set_back);
+        sbypass_test::register_test("custom_app_short_path", &test_short_path);
         sbypass_test::register_test("custom_app_running_process", &test_running_process);
         sbypass_test::register_test("custom_app_ui_and_stop", &test_ui_and_stop);
         sbypass_test::register_test("custom_app_sni_gate", &test_sni_gate);
