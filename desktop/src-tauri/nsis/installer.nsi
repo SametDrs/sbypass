@@ -395,6 +395,57 @@ Var InstalledSize
 Var InstalledFileCount
 Var InstalledDirCount
 
+; sbypass: every file is extracted next to its target as `<file>.new` before any target is touched, so running out
+; of disk space or cancelling keeps the installed version complete. The main executable is replaced last: whatever
+; fails, the old one stays in place and keeps reporting the old version.
+; A failed extraction offers retry or cancel, but not skipping the file.
+AllowSkipFiles off
+
+Var ReplaceAttempt
+Var ReplacedFile
+
+!macro MoveNewFile file
+  ; MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+  System::Call 'kernel32::MoveFileExW(w "$INSTDIR\${file}.new", w "$INSTDIR\${file}", i 9) i .r0'
+!macroend
+
+; Moves `<file>.new` over `<file>`. A failed move leaves the target alone.
+; Windows keeps the WinDivert driver loaded after the engine exits, which locks its file until a restart. A locked
+; file cannot be replaced but can be renamed, so it is moved aside, and moved back if the new one cannot take its
+; place. The service is shared with other tools, so it is not stopped here.
+; Retries for five seconds, since a process that was just ended or a virus scanner can still hold the target.
+!macro ReplaceWithNew file
+  StrCpy $ReplaceAttempt 0
+  ${Do}
+    !insertmacro MoveNewFile "${file}"
+    ${If} $0 = 0
+    ${AndIf} ${FileExists} "$INSTDIR\${file}"
+      GetTempFileName $ReplacedFile "$INSTDIR"
+      Delete $ReplacedFile
+      ClearErrors
+      Rename "$INSTDIR\${file}" $ReplacedFile
+      ${IfNot} ${Errors}
+        !insertmacro MoveNewFile "${file}"
+        ${If} $0 = 0
+          Rename $ReplacedFile "$INSTDIR\${file}"
+        ${Else}
+          Delete /REBOOTOK $ReplacedFile
+        ${EndIf}
+      ${EndIf}
+      ClearErrors
+    ${EndIf}
+    ${If} $0 <> 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $ReplaceAttempt $ReplaceAttempt + 1
+    ${If} $ReplaceAttempt >= 20
+      SetErrorLevel 2
+      Abort "$(^CantWrite)$INSTDIR\${file}"
+    ${EndIf}
+    Sleep 250
+  ${Loop}
+!macroend
+
 Section Install
   SetOutPath $INSTDIR
 
@@ -404,21 +455,30 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
-  ; Copy main executable
-  File "${MAINBINARYSRCPATH}"
-
-  ; Copy resources
+  ; Extract resources
   {{#each resources_dirs}}
     CreateDirectory "$INSTDIR\\{{this}}"
   {{/each}}
   {{#each resources}}
-    File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
+    File /a "/oname={{this.[1]}}.new" "{{no-escape @key}}"
   {{/each}}
 
-  ; Copy external binaries
+  ; Extract external binaries
   {{#each binaries}}
-    File /a "/oname={{this}}" "{{no-escape @key}}"
+    File /a "/oname={{this}}.new" "{{no-escape @key}}"
   {{/each}}
+
+  ; Extract main executable
+  File "/oname=${MAINBINARYNAME}.exe.new" "${MAINBINARYSRCPATH}"
+
+  ; Replace the installed files, main executable last
+  {{#each resources}}
+    !insertmacro ReplaceWithNew "{{this.[1]}}"
+  {{/each}}
+  {{#each binaries}}
+    !insertmacro ReplaceWithNew "{{this}}"
+  {{/each}}
+  !insertmacro ReplaceWithNew "${MAINBINARYNAME}.exe"
 
   ; Create file associations
   {{#each file_associations as |association| ~}}
@@ -521,6 +581,14 @@ FunctionEnd
 ; sbypass: an update has already closed the app, so bring it back when the installation fails.
 ; `--update-failed` lets it turn protection back on although the version did not change.
 Function .onInstFailed
+  {{#each resources}}
+    Delete "$INSTDIR\\{{this.[1]}}.new"
+  {{/each}}
+  {{#each binaries}}
+    Delete "$INSTDIR\\{{this}}.new"
+  {{/each}}
+  Delete "$INSTDIR\${MAINBINARYNAME}.exe.new"
+
   ${If} $UpdateMode = 1
   ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --update-failed'

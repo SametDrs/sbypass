@@ -5,6 +5,7 @@
 .DESCRIPTION
   Nothing is pushed or published. The signing key is read only from the environment variables
   TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD, and only the bundling step sees it.
+  The working tree must match HEAD, apart from the version edits made by -SetVersion.
 
 .PARAMETER Version
   Release version as X.Y.Z. The release tag must be vX.Y.Z.
@@ -15,6 +16,10 @@
 .PARAMETER Notes
   Release notes stored in latest.json.
 
+.PARAMETER CiPassedFor
+  Full id of the current commit, stating that CI passed for it. Required when not elevated, because the Rust
+  tests only run elevated.
+
 .EXAMPLE
   powershell -File scripts\release.ps1 -Version 0.2.0 -SetVersion
 #>
@@ -22,7 +27,8 @@
 param(
     [Parameter(Mandatory = $true)][ValidatePattern('^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')][string]$Version,
     [switch]$SetVersion,
-    [string]$Notes = ''
+    [string]$Notes = '',
+    [string]$CiPassedFor = ''
 )
 
 Set-StrictMode -Version 2
@@ -39,13 +45,14 @@ $versionFields = @(
     @{ Path = Join-Path $tauri 'tauri.conf.json'; Pattern = '(?m)^  "version": "([^"]+)"' }
     @{ Path = Join-Path $tauri 'Cargo.toml'; Pattern = '\[package\]\s+name = "sbypass"\s+version = "([^"]+)"' }
     @{ Path = Join-Path $tauri 'Cargo.lock'; Pattern = 'name = "sbypass"\r?\nversion = "([^"]+)"' }
+    @{ Path = Join-Path $tauri 'app.manifest'; Pattern = 'name="sbypass\.Desktop" version="(\d+\.\d+\.\d+)\.0"' }
     @{ Path = Join-Path $desktop 'package.json'; Pattern = '(?m)^  "version": "([^"]+)"' }
     @{ Path = Join-Path $desktop 'package-lock.json'; Pattern = '(?m)^  "version": "([^"]+)"' }
     @{ Path = Join-Path $desktop 'package-lock.json'; Pattern = '"": \{\s+"name": "sbypass",\s+"version": "([^"]+)"' }
 )
 
-function Get-VersionField($Field) {
-    $match = [regex]::Match([IO.File]::ReadAllText($Field.Path), $Field.Pattern)
+function Get-VersionField($Field, [string]$Text = [IO.File]::ReadAllText($Field.Path)) {
+    $match = [regex]::Match($Text, $Field.Pattern)
     if (-not $match.Success) { throw "No sbypass version found in $($Field.Path)" }
     $match.Groups[1]
 }
@@ -53,6 +60,37 @@ function Get-VersionField($Field) {
 function Write-Utf8([string]$Path, [string]$Text) {
     # Windows PowerShell's own UTF-8 output starts with a BOM, which the updater's JSON parser rejects.
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding $false))
+}
+
+function Invoke-Git {
+    $lines = @(git -C $root @args)
+    if ($LASTEXITCODE -ne 0) { throw "git $args failed (exit code $LASTEXITCODE)" }
+    $lines
+}
+
+# Throws unless the working tree matches HEAD apart from the sbypass version. Returns the files with such an edit.
+function Get-VersionEdits {
+    foreach ($line in @(Invoke-Git status --porcelain --untracked-files=all)) {
+        $path = $line.Substring(3)
+        $fields = @($versionFields | Where-Object { $_.Path.Substring($root.Length + 1).Replace('\', '/') -eq $path })
+        $same = $false
+        if ($fields.Count -and $line -match '^[ M]{2} ') {
+            # With the committed version put back, the file must be the committed one.
+            $committed = @(Invoke-Git show "HEAD:$path") -join "`n"
+            $text = [IO.File]::ReadAllText($fields[0].Path)
+            foreach ($field in $fields) {
+                $group = Get-VersionField $field $text
+                $text = $text.Remove($group.Index, $group.Length).Insert($group.Index, (Get-VersionField $field $committed).Value)
+            }
+            $temp = [IO.Path]::GetTempFileName()
+            try {
+                Write-Utf8 $temp $text
+                $same = (Invoke-Git hash-object "--path=$path" $temp) -eq (Invoke-Git rev-parse "HEAD:$path")
+            } finally { Remove-Item -LiteralPath $temp }
+        }
+        if (-not $same) { throw "The working tree has changes that are not part of the release commit: $line" }
+        $path
+    }
 }
 
 function Invoke-Step([string]$Name, [scriptblock]$Command) {
@@ -78,6 +116,16 @@ foreach ($name in $keyNames) {
     $keys[$name] = $value
 }
 
+$commit = Invoke-Git rev-parse HEAD
+Get-VersionEdits | Out-Null
+
+$principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+$elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($CiPassedFor -and $CiPassedFor -ne $commit) { throw "-CiPassedFor names another commit than HEAD ($commit)." }
+if (-not $elevated -and -not $CiPassedFor) {
+    throw "The Rust tests need an elevated shell. Run elevated, or pass -CiPassedFor $commit after CI passed for that commit."
+}
+
 if ($SetVersion) {
     foreach ($field in $versionFields) {
         $group = Get-VersionField $field
@@ -97,6 +145,7 @@ $setup = "sbypass_${Version}_x64-setup.exe"
 $output = Join-Path $tauri 'target\release\bundle\nsis'
 $setupPath = Join-Path $output $setup
 $manifestPath = Join-Path $output 'latest.json'
+$sourcePath = Join-Path $output "sbypass_${Version}_source.txt"
 
 try {
     # Build scripts, npm packages and compilers have no business with the signing key.
@@ -105,16 +154,30 @@ try {
     Push-Location $root
     try {
         Invoke-Step 'Configure engine' { cmake -S core -B core/build -A x64 }
-        Invoke-Step 'Build engine' { cmake --build core/build --config Release --target sbypass-engine }
+        Invoke-Step 'Build engine' { cmake --build core/build --config Release }
+        $searchPath = $env:PATH
+        $env:PATH = "$root\drivers\WinDivert\x64;$searchPath"
+        try {
+            Invoke-Step 'Test engine' { ctest --test-dir core/build -C Release --output-on-failure --no-tests=error }
+        } finally { $env:PATH = $searchPath }
     } finally { Pop-Location }
 
     Push-Location $desktop
     try {
         Invoke-Step 'Install npm packages' { npm.cmd ci }
         Invoke-Step 'Build app' { npm.cmd run tauri -- build --no-bundle --ci -- --locked }
+        # After the app build, because the tests embed the built frontend too.
+        if ($elevated) {
+            Push-Location $tauri
+            try { Invoke-Step 'Test app' { cargo test --locked } } finally { Pop-Location }
+        }
+
+        # Sign only what the recorded commit describes, even when something changed during the build.
+        $edits = @(Get-VersionEdits)
+        if ((Invoke-Git rev-parse HEAD) -ne $commit) { throw 'HEAD changed during the build.' }
 
         # Leftovers of an earlier run must not be mistaken for this release.
-        foreach ($path in $setupPath, "$setupPath.sig", $manifestPath) {
+        foreach ($path in $setupPath, "$setupPath.sig", $manifestPath, $sourcePath) {
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
         }
         foreach ($name in $keyNames) { [Environment]::SetEnvironmentVariable($name, $keys[$name], 'Process') }
@@ -155,7 +218,16 @@ $manifest = [ordered]@{
 }
 Write-Utf8 $manifestPath (($manifest | ConvertTo-Json -Depth 5) + "`n")
 
+$source = @("Commit: $commit")
+if ($edits.Count) {
+    $source += "Uncommitted version edits ($Version), to be committed before tagging:"
+    $source += $edits | ForEach-Object { "  $_" }
+}
+$source += if ($elevated) { 'Rust tests: passed in this run' } else { 'Rust tests: not run here, CI stated as passed for this commit' }
+Write-Utf8 $sourcePath (($source -join "`n") + "`n")
+
 Write-Host ''
+$source | Write-Host
 Write-Host "Release $Version is ready. Nothing was published. Attach these files to the GitHub release v${Version}:"
 Write-Host "  $setupPath"
 Write-Host "  $manifestPath"

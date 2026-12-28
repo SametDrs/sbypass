@@ -4,10 +4,10 @@
 //! the admin-only data folder, then take `Shared::ops`, stop the engine and hand over to the installer.
 //! Everything that can fail because of the network, the package or the disk fails before protection is touched.
 
-use crate::{autostart, blocking, recover_op, settings, settings::Files, stop_op, toast, Runtime, Shared};
+use crate::{autostart, blocking, recover_op, settings, settings::Files, stop_op, toast, Phase, Runtime, Shared};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{io, path::Path, process::{Command,Stdio}, sync::{Arc, atomic::{AtomicU8,Ordering}}, time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::{io, path::Path, process::{Child,Command,Stdio}, sync::{Arc, atomic::{AtomicBool,AtomicU8,Ordering}}, time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::{Error, Update, UpdaterExt};
 
@@ -74,10 +74,16 @@ fn percent(received: u64, total: Option<u64>) -> u8 {
 fn marker(from: &str, now: u64) -> Value { json!({"from":from, "created":now}) }
 
 /// A marker counts only while it is fresh, and only when the version changed or the installer itself reported failure.
-fn should_resume(marker: &Value, current: &str, now: u64, failed: bool) -> bool {
-    let (Some(from),Some(created)) = (marker["from"].as_str(),marker["created"].as_u64()) else { return false; };
-    created.abs_diff(now) <= MARKER_MAX_AGE && (from != current || failed)
+/// The error is the reason for ignoring it.
+fn accept(marker: &Value, current: &str, now: u64, failed: bool) -> Result<(),&'static str> {
+    let (Some(from),Some(created)) = (marker["from"].as_str(),marker["created"].as_u64()) else { return Err("işaret okunamadı"); };
+    if created.abs_diff(now) > MARKER_MAX_AGE { return Err("işaret eski"); }
+    if from == current && !failed { return Err("sürüm değişmedi"); }
+    Ok(())
 }
+
+/// Set at startup when protection was on before an update but is not turned back on. Reported once by [`watch`].
+static NOT_RESUMED: AtomicBool = AtomicBool::new(false);
 
 fn epoch() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
 
@@ -92,9 +98,33 @@ pub fn take_marker(files: &mut Files, prefs: &Value, current: &str, failed: bool
     // Removed before it is acted on: a marker that cannot be removed would resume on every launch.
     if let Err(e) = files.remove_state(MARKER) {
         files.log("WARNING",&format!("Güncelleme işareti silinemedi: {e}"),prefs);
-        return false;
+        return discarded(files,prefs,"işaret silinemedi");
     }
-    should_resume(&marker,current,epoch(),failed)
+    match accept(&marker,current,epoch(),failed) {
+        Ok(()) => true,
+        Err(reason) => discarded(files,prefs,reason),
+    }
+}
+
+fn discarded(files: &mut Files, prefs: &Value, reason: &str) -> bool {
+    files.log("WARNING",&format!("Güncellemeden önce açık olan koruma geri açılmadı: {reason}."),prefs);
+    // With this setting on, the launch itself starts protection and reports any failure.
+    NOT_RESUMED.store(prefs["general"]["auto_connect_on_start"] != true,Ordering::Release);
+    false
+}
+
+/// Tells the user that protection stayed off after an update, unless it was started in the meantime.
+async fn warn_not_resumed(app: &AppHandle) {
+    if !NOT_RESUMED.swap(false,Ordering::AcqRel) { return; }
+    {
+        let mut rt = app.state::<Shared>().inner().runtime.lock().await;
+        if rt.phase != Phase::Stopped { return; }
+        // Keeps a warning from loading the settings.
+        let earlier = std::mem::take(&mut rt.warning);
+        rt.warning = format!("Koruma güncellemeden sonra yeniden açılmadı. Güç düğmesinden başlatın. {earlier}").trim_end().to_owned();
+        rt.publish(app);
+    }
+    toast(app,"Koruma güncellemeden sonra yeniden açılmadı. Başlatmak için sbypass penceresini açın.").await;
 }
 
 fn describe(error: &Error) -> String {
@@ -159,6 +189,7 @@ pub async fn check(app: &AppHandle, manual: bool) -> Result<bool,String> {
 
 /// Background checks. Failures are only logged.
 pub async fn watch(app: AppHandle) {
+    warn_not_resumed(&app).await;
     let state = app.state::<Shared>();
     let mut next = Instant::now();
     loop {
@@ -246,7 +277,8 @@ async fn run(app: &AppHandle, update: &Update) -> Result<(),String> {
         // Also cancels a pending automatic restart. Like a settings restart, this leaves Discord alone.
         stop_op(app,false).await?;
         if state.quitting.load(Ordering::Acquire) { return Err("Uygulama kapanıyor.".to_owned()); }
-        blocking(move || launch(&installer).map_err(|e| format!("Kurulum başlatılamadı: {e}"))).await
+        let child = blocking(move || launch(&installer).map_err(|e| format!("Kurulum başlatılamadı: {e}"))).await?;
+        installer_ended(&state,child).await
     }.await;
     if let Err(message) = launched {
         {
@@ -259,6 +291,7 @@ async fn run(app: &AppHandle, update: &Update) -> Result<(),String> {
         if protected && let Some(notice) = recover_op(app).await { toast(app,notice).await; }
         return Err(message);
     }
+    // Only reached when the user quit meanwhile: normally the installer has ended this process by now.
     // Set before `ops` is released: operations that were waiting for it must not start anything now.
     state.quitting.store(true,Ordering::Release);
     state.finished.store(true,Ordering::Release);
@@ -266,13 +299,28 @@ async fn run(app: &AppHandle, update: &Update) -> Result<(),String> {
     Ok(())
 }
 
+/// Waits next to the running installer, which ends this process before it replaces any file (`nsis/hooks.nsh`).
+/// Still being here when it exits means it changed nothing, so that is always a failure.
+/// Returns `Ok` when the user quits meanwhile; the installer carries on without this process.
+async fn installer_ended(state: &Shared, mut installer: Child) -> Result<(),String> {
+    loop {
+        match installer.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => return Err(format!("Kurulum tamamlanmadan kapandı ({status}).")),
+            Err(e) => return Err(format!("Kurulum izlenemedi: {e}")),
+        }
+        if state.quitting.load(Ordering::Acquire) { return Ok(()); }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Starts the verified installer with the arguments `Update::install` uses for NSIS in passive mode.
 ///
 /// `Update::install` itself is not used: it runs elevated code from the user-writable temp folder, and it tears
 /// down the tray before it knows whether the installer started, which would leave nothing to return to.
-fn launch(installer: &Path) -> io::Result<()> {
+fn launch(installer: &Path) -> io::Result<Child> {
     Command::new(installer).args(["/P","/UPDATE","/R"]).current_dir(autostart::system_dir()?)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 }
 
 #[cfg(test)]
@@ -284,25 +332,25 @@ mod tests {
     #[test]
     fn marker_resumes_only_after_a_version_change() {
         let marker = marker("0.2.0",NOW);
-        assert!(should_resume(&marker,"0.3.0",NOW + 20,false));
-        assert!(!should_resume(&marker,"0.2.0",NOW + 20,false));
+        assert_eq!(accept(&marker,"0.3.0",NOW + 20,false),Ok(()));
+        assert_eq!(accept(&marker,"0.2.0",NOW + 20,false),Err("sürüm değişmedi"));
     }
 
     #[test]
     fn marker_resumes_the_old_version_when_the_installer_reported_failure() {
         let marker = marker("0.2.0",NOW);
-        assert!(should_resume(&marker,"0.2.0",NOW + 20,true));
-        assert!(!should_resume(&marker,"0.2.0",NOW + MARKER_MAX_AGE + 1,true));
+        assert_eq!(accept(&marker,"0.2.0",NOW + 20,true),Ok(()));
+        assert_eq!(accept(&marker,"0.2.0",NOW + MARKER_MAX_AGE + 1,true),Err("işaret eski"));
     }
 
     #[test]
     fn stale_or_malformed_markers_are_ignored() {
         let fresh = marker("0.2.0",NOW);
-        assert!(should_resume(&fresh,"0.3.0",NOW + MARKER_MAX_AGE,false));
-        assert!(!should_resume(&fresh,"0.3.0",NOW + MARKER_MAX_AGE + 1,false));
-        assert!(!should_resume(&fresh,"0.3.0",NOW - MARKER_MAX_AGE - 1,false));
+        assert_eq!(accept(&fresh,"0.3.0",NOW + MARKER_MAX_AGE,false),Ok(()));
+        assert_eq!(accept(&fresh,"0.3.0",NOW + MARKER_MAX_AGE + 1,false),Err("işaret eski"));
+        assert_eq!(accept(&fresh,"0.3.0",NOW - MARKER_MAX_AGE - 1,false),Err("işaret eski"));
         for broken in [Value::Null,json!([]),json!({"from":"0.2.0"}),json!({"created":NOW}),json!({"from":2,"created":"x"})] {
-            assert!(!should_resume(&broken,"0.3.0",NOW,true));
+            assert_eq!(accept(&broken,"0.3.0",NOW,true),Err("işaret okunamadı"));
         }
     }
 
