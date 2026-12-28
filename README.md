@@ -3,13 +3,13 @@
 <p align="center">
   <img src="assets/logo.png" width="112" height="112" alt="sbypass Logo">
   <br>
-  <b>Windows 11 x64 için profil tabanlı, süreç bazlı DPI baypas çözümü: Discord, Roblox ve tarayıcılar.</b>
+  <b>Windows 11 x64 için profil tabanlı, süreç bazlı DPI baypas çözümü: Discord, Roblox, tarayıcılar ve kendi eklediğiniz uygulamalar.</b>
   <br>
   <sub>Geliştirici: <a href="https://github.com/SametDrs">SametDrs</a></sub>
 </p>
 
 <p align="center">
-  <img src="assets/ekrangoruntusu.png" width="360" alt="sbypass arayüzü">
+  <img src="assets/ekrangoruntusu.png" width="360" alt="sbypass ana ekranı: koruma aktif, dört hedefin durumu">
 </p>
 
 > sbypass, SDPI projesinden türetilmiştir. İki uygulamayı aynı anda çalıştırmayın; sbypass, SDPI açıkken uyarı verir.
@@ -47,8 +47,8 @@ Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil a
 - **Zehirli DNS Koruması:** ISS'nin döndürdüğü engel sayfası adresleri yakalanır ve DNS-over-HTTPS (Cloudflare/Google) ile doğru adreslerle değiştirilir. Tarayıcıda "Güvenli DNS" ayarına gerek kalmaz.
 - **Alan Adı Bazlı DNS Düzeltme:** Yalnızca açık profillerin alan adları için giden sorgular DNS-over-HTTPS ile yanıtlanır. Diğer adların DNS yanıtına yalnızca içinde bilinen bir engel sayfası adresi varsa dokunulur: o adın doğru adresi Cloudflare ya da Google'a sorulur. Bu adlar günlüğe yazılmaz.
 - **Engel Adresi Öğrenme (isteğe bağlı, varsayılan kapalı):** Ayarlardan açarsanız sbypass, ISS'nizin engel sayfası adresini öğrenir. Bunun için arada bir hem DNS sunucunuza hem Cloudflare/Google'a sabit birkaç ad sorar (discord.com, www.roblox.com, www.wattpad.com, pastebin.com ve karşılaştırma adları); ziyaret ettiğiniz siteleri kullanmaz ve kaydetmez. Öğrenilen adres bütün sitelerin yanıtlarında aranır. Aile, okul ya da şirket filtresi de ISS engeli gibi göründüğünden, böyle bir filtre kullanıyorsanız açmayın; DNS sunucusu elle ayarlanmışsa öğrenme kendiliğinden devre dışı kalır.
-- **Gizlilik:** Tarayıcı trafiğinde ziyaret edilen sitelerin adları (SNI) günlüğe yazılmaz.
-- **Ses, Görüntü ve Oyun Trafiği:** UDP (RTP/DTLS, Roblox oyun trafiği) doğrudan geçer; gecikme eklenmez.
+- **Gizlilik:** Tarayıcılarda ziyaret edilen sitelerin adları (SNI) günlüğe yazılmaz. Kendi uygulamalarınızda yalnızca Discord ve Roblox adresleri yazılır.
+- **Ses, Görüntü ve Oyun Trafiği:** UDP 443 dışındaki UDP trafiği (RTP/DTLS, Roblox oyun trafiği) değiştirilmeden geçer. Hedeflerin QUIC (UDP 443) trafiği düşürülür; uygulama TCP'ye geçer.
 - **Bağlantı Testi:** Discord ve Roblox için DNS, TCP ve gerçek TLS+SNI denemesi yapar; çalışan bir strateji bulursa önerir.
 - **Otomatik Strateji Geçişi:** Kararı bu teste dayandırır; internet yokken strateji değiştirmez.
 - **Kendini Toparlama:** Motor beklenmedik kapanırsa bildirim gösterir ve yeniden başlatmayı dener.
@@ -62,9 +62,12 @@ Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil a
 
 ## 🛠️ Hızlı Başlangıç
 
-1. `sbypass_0.3.1_x64-setup.exe` dosyasını çalıştırın ve yönetici iznini (UAC) onaylayın.
+1. [Son sürümden](https://github.com/SametDrs/sbypass/releases/latest) `sbypass_0.3.1_x64-setup.exe` dosyasını indirip çalıştırın ve yönetici iznini (UAC) onaylayın.
 2. **Hedefler** bölümünden istediğiniz profilleri seçin.
-3. Ortadaki güç düğmesine basın. Halka yeşile döndüğünde trafik yönlendiriliyordur.
+3. Başka bir uygulama eklemek isterseniz **Ayarlar → Kendi uygulamaların → Uygulama ekle** yolunu izleyin ve **Kaydet**'e basın.
+4. Ana ekranda ortadaki güç düğmesine basın. Halka yeşile döndüğünde koruma çalışıyordur; **Bağlantıyı test et** ile deneyebilirsiniz.
+
+v0.1.0'da güncelleme özelliği yoktur; o sürümden yeni sürüme kurulum dosyasıyla geçin. Sonraki sürümler uygulama içinden güncellenir.
 
 Ayarlar ve günlükler `%ProgramData%\sbypass` altında tutulur. Kaldırmak için Windows "Uygulamalar" listesinden **sbypass**'ı kaldırın.
 
