@@ -275,13 +275,18 @@ DpiDecision DpiEngine::process_discord_outbound_packet(
     uint32_t packet_len,
     uint8_t protocol,
     uint16_t remote_port,
-    Profile profile) const {
+    Profile profile,
+    const std::optional<SplitStrategy>& split) const {
     DpiDecision decision{};
     if (packet_bytes == nullptr || packet_len < 20) {
         return decision;
     }
 
-    const DpiEngineConfig cfg = config();
+    DpiEngineConfig cfg = config(); // A copy: `split` never reaches the live configuration.
+    if (split) {
+        cfg.tcp.split_mode = split->split_mode;
+        cfg.tcp.reverse_order = split->reverse_order;
+    }
 
     // 1. UDP handling: NEVER touch voice/video RTP/DTLS payloads.
     // Apply QUIC fallback policy on outbound UDP destination port 443 for targeted profiles.

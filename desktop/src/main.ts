@@ -29,6 +29,7 @@ type Outcome = "ok" | "offline" | "no_resolver" | "dns" | "tcp" | "tls" | "certi
 interface TestResult {
   profiles: { id: "discord" | "roblox"; outcome: Outcome; fixed: boolean }[];
   suggestion: { split_mode: string; reverse_order: boolean; label: string; active: boolean } | null;
+  note: string | null;
 }
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -52,7 +53,7 @@ const outcomeText: Record<Outcome, [string, string, string]> = {
   no_resolver: ["warning", "Test edilemedi", "Güvenli DNS sunucularına ulaşılamadı. Güvenlik duvarınızı veya ağınızı denetleyin."],
   dns: ["error", "DNS engelli", "Windows doğru adresi alamıyor. Ayarlardan DNS düzeltmeyi açın; açıksa korumayı kapatıp yeniden başlatın."],
   tcp: ["error", "Sunucuya ulaşılamıyor", "Adres engelli veya hizmet kapalı olabilir. Bir süre sonra yeniden deneyin."],
-  tls: ["error", "Engel aşılamadı", "Bağlantı site adına göre kesiliyor. Ayarlardan başka bir sahte paket seçeneği deneyin."],
+  tls: ["error", "Bağlantı kurulamadı", "Engel aşılamıyor ya da hizmet geçici olarak çalışmıyor olabilir."],
   certificate: ["error", "Sertifika sorunu", "Araya giren bir antivirüs veya ağ olabilir. Bilgisayarın saatini de denetleyin."],
   not_applied: ["warning", "Kesin sonuç yok", "Koruma test bağlantısına uygulanamadı. Antivirüsün HTTPS taramasını kapatıp yeniden deneyin."],
 };
@@ -396,7 +397,7 @@ button("test-run").onclick = async () => {
   try {
     const result = await invoke<TestResult>("test_connection");
     testing = false;
-    showTest("", result);
+    showTest(result.note ?? "", result);
   } catch (e) {
     testing = false;
     showTest(String(e));

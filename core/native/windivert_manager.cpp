@@ -569,7 +569,7 @@ bool WinDivertManager::try_handle_probe(
         }
         decision = dpi_engine_.process_discord_outbound_packet(
             packet_bytes, packet_len, parsed.flow_key.protocol, parsed.flow_key.remote_port,
-            probe->profile);
+            probe->profile, probe->split);
         if (decision.action != DpiAction::ReplaceWithSegments || decision.segments.empty()) {
             return false;
         }
@@ -592,8 +592,9 @@ bool WinDivertManager::try_handle_probe(
     if (owner != OwnerVerdict::VerifiedTarget) {
         count_modified_packet(owner);
     }
-    log_.write("probe tls split id={} split_mode={} fake={}{} segments_sent={}/{}",
-               probe->id, to_string(decision.split_mode), to_string(decision.fake_mode),
+    log_.write("probe tls split id={} split_mode={}{} fake={}{} segments_sent={}/{}",
+               probe->id, to_string(decision.split_mode), probe->split ? "(requested)" : "",
+               to_string(decision.fake_mode),
                decision.fake_mode == FakeMode::None ? "" : (fake_sent ? "(sent)" : "(failed)"),
                injected, decision.segments.size());
     return true;

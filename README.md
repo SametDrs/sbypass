@@ -46,14 +46,18 @@ Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil a
 - **Alan Adı Bazlı DNS Düzeltme:** Yalnızca açık profillerin alan adları düzeltilir; diğer DNS trafiğine dokunulmaz ve kaydı tutulmaz.
 - **Gizlilik:** Tarayıcı trafiğinde ziyaret edilen sitelerin adları (SNI) günlüğe yazılmaz.
 - **Ses, Görüntü ve Oyun Trafiği:** UDP (RTP/DTLS, Roblox oyun trafiği) doğrudan geçer; gecikme eklenmez.
-- **Canlı Ping Göstergesi**, **Tek Tıkla Bağlantı Onarımı** ve **Otomatik Mod Geçişi** SDPI'den devralınmıştır.
+- **Bağlantı Testi:** Discord ve Roblox için DNS, TCP ve gerçek TLS+SNI denemesi yapar; çalışan bir strateji bulursa önerir.
+- **Otomatik Strateji Geçişi:** Kararı bu teste dayandırır; internet yokken strateji değiştirmez.
+- **Kendini Toparlama:** Motor beklenmedik kapanırsa bildirim gösterir ve yeniden başlatmayı dener.
+- **İmzalı Güncelleme:** Yeni sürümü bildirir, yalnızca **Güncelle** dediğinizde indirip kurar. İmzası geçersiz paketi kurmaz.
+- **Canlı Ping Göstergesi** ve **Tek Tıkla Bağlantı Onarımı** SDPI'den devralınmıştır.
 - **Sistem Tepsisi:** Windows açılışında sessizce başlayabilir, pencere kapatıldığında tepside çalışmaya devam eder.
 
 ---
 
 ## 🛠️ Hızlı Başlangıç
 
-1. `sbypass_0.1.0_x64-setup.exe` dosyasını çalıştırın ve yönetici iznini (UAC) onaylayın.
+1. `sbypass_0.2.0_x64-setup.exe` dosyasını çalıştırın ve yönetici iznini (UAC) onaylayın.
 2. **Hedefler** bölümünden istediğiniz profilleri seçin.
 3. Ortadaki güç düğmesine basın. Halka yeşile döndüğünde trafik yönlendiriliyordur.
 
@@ -69,7 +73,7 @@ cmake --build core/build --config Release
 # 2) Masaüstü uygulaması (Tauri 2) ve kurulum dosyası
 cd desktop
 npm install
-npm run tauri build   # -> src-tauri/target/release/bundle/nsis/sbypass_0.1.0_x64-setup.exe
+npm run tauri build   # -> src-tauri/target/release/bundle/nsis/sbypass_0.2.0_x64-setup.exe
 ```
 
 ---

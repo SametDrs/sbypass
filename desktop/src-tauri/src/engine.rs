@@ -148,11 +148,14 @@ impl Engine {
     }
 }
 
-pub async fn configure(pipe: &Pipe, settings: &Value) -> Result<(),String> {
-    pipe.request(json!({"cmd":"update_config","tcp_enabled":settings["tcp_strategy"]["enabled"],
+pub async fn configure(pipe: &Pipe, settings: &Value) -> Result<(),String> { pipe.request(config_request(settings)).await.map(|_|()) }
+
+/// The request that applies everything the engine can change while it runs.
+pub fn config_request(settings: &Value) -> Value {
+    json!({"cmd":"update_config","tcp_enabled":settings["tcp_strategy"]["enabled"],
         "split_mode":settings["tcp_strategy"]["split_mode"],"reverse_order":settings["tcp_strategy"]["reverse_order"],
         "quic_strategy":settings["quic_strategy"]["mode"],
-        "reset_discord_on_stop":settings["general"]["on_stop_discord_action"]=="reset_connections"})).await.map(|_|())
+        "reset_discord_on_stop":settings["general"]["on_stop_discord_action"]=="reset_connections"})
 }
 
 #[cfg(test)]

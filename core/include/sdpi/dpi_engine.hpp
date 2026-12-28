@@ -4,6 +4,7 @@
 #include "sdpi/types.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <shared_mutex>
 #include <vector>
 
@@ -56,12 +57,15 @@ public:
     // Processes an OUTBOUND packet that has ALREADY been verified by FlowTracker
     // as belonging to a targeted process.
     // Never modifies UDP media packets; never produces invalid checksums.
+    // `split` replaces the configured split strategy for this packet only. It does not
+    // enable a disabled TCP strategy.
     [[nodiscard]] DpiDecision process_discord_outbound_packet(
         const uint8_t* packet_bytes,
         uint32_t packet_len,
         uint8_t protocol,
         uint16_t remote_port,
-        Profile profile = Profile::Discord) const;
+        Profile profile = Profile::Discord,
+        const std::optional<SplitStrategy>& split = std::nullopt) const;
 
     // Pure TCP segment splitter exposed for deterministic unit testing.
     [[nodiscard]] static bool split_tcp_packet(

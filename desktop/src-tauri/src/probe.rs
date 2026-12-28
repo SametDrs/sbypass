@@ -2,8 +2,9 @@
 //!
 //! The TLS connection is made by this process, which the engine normally ignores. Each connection is therefore
 //! registered with the engine first; only its `modified` answer proves that the bypass was applied.
+//! The registration names the strategy for this one connection, so a test never changes how other traffic is handled.
 
-use crate::ipc::Pipe;
+use crate::{fallback::Strategy, ipc::Pipe};
 use reqwest::{redirect::Policy, Client};
 use rustls::{
     client::{danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier}, Resumption},
@@ -55,7 +56,8 @@ pub enum Outcome {
     /// The connection works, but Windows does not get a usable address for the host.
     Dns,
     Tcp,
-    /// TLS was cut although the bypass was applied: the SNI block was not avoided.
+    /// The server accepted the connection but TLS got no answer, although the bypass was applied. Usually the SNI block,
+    /// but an outage of the service looks the same.
     Tls,
     Certificate,
     /// The engine did not change the test connection, so its result says nothing about the bypass.
@@ -114,11 +116,22 @@ fn doh_addresses(reply: &Value) -> Vec<Ipv4Addr> {
         .filter(|ip: &Ipv4Addr| !bogus((*ip).into())).collect()
 }
 
-/// Tells that the test must end. Polled, so that it can combine any number of reasons.
-pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+/// Tells when the test must end. Polled, so that it can combine any number of reasons.
+#[derive(Clone,Copy)]
+pub struct Stop<'a> {
+    /// Any reason, including `quitting`.
+    pub wanted: &'a (dyn Fn() -> bool + Sync),
+    /// The app is closing: nothing is cleaned up in the engine, which is about to stop as well.
+    pub quitting: &'a AtomicBool,
+}
 
-/// `None` when the test was stopped before `work` completed. `work` is dropped then.
-async fn unless<T>(stop: Stop<'_>, work: impl Future<Output=T>) -> Option<T> {
+impl Stop<'_> {
+    pub fn now(self) -> bool { (self.wanted)() }
+    fn quitting(self) -> bool { self.quitting.load(Ordering::Acquire) }
+}
+
+/// `None` when `stop` was true before `work` completed. `work` is dropped then.
+async fn unless<T>(stop: impl Fn() -> bool, work: impl Future<Output=T>) -> Option<T> {
     let stopped = async { while !stop() { sleep(Duration::from_millis(50)).await; } };
     tokio::select! { biased; () = stopped => None, value = work => Some(value) }
 }
@@ -217,12 +230,14 @@ impl Prober {
             Ok(Ok(true)) => Handshake::Done,
             // The server answered, so this was not the SNI block.
             _ if unverified.load(Ordering::Acquire) => Handshake::Untrusted,
+            // A block or a server that is out of service: nothing here can tell them apart.
             _ => Handshake::Cut,
         }
     }
 
-    /// One registered connection to `address`. `None` when stopped; the registration is cancelled in every case.
-    async fn attempt(&self, target: Target, address: Ipv4Addr, stop: Stop<'_>) -> Option<Outcome> {
+    /// One registered connection to `address`, split with `strategy`. `None` when stopped. The registration is cancelled
+    /// unless the app is closing or the engine does not answer; it then expires by itself.
+    async fn attempt(&self, target: Target, address: Ipv4Addr, strategy: Strategy, stop: Stop<'_>) -> Option<Outcome> {
         let bound = TcpSocket::new_v4().and_then(|socket| {
             socket.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED,0)))?;
             let port = socket.local_addr()?.port();
@@ -232,16 +247,16 @@ impl Prober {
             Ok(bound) => bound,
             Err(e) => { self.note(format!("Test soketi açılamadı: {e}")); return Some(Outcome::NotApplied); }
         };
-        // Not interruptible: dropping this request could lose the id that is needed for the cancellation.
-        let registered = self.pipe.request(json!({"cmd":"register_probe","profile":target.profile(),"local_port":port,
-            "remote_addr":address.to_string()})).await;
+        // Only quitting interrupts it: dropping this request could lose the id that is needed for the cancellation.
+        let registered = unless(|| stop.quitting(),self.pipe.request_once(json!({"cmd":"register_probe","profile":target.profile(),
+            "local_port":port,"remote_addr":address.to_string(),"split_mode":strategy.0,"reverse_order":strategy.1}))).await?;
         let id = match registered.map(|reply| reply["probe_id"].as_u64()) {
             Ok(Some(id)) => id,
             Ok(None) => { self.note("Motor test kimliği vermedi.".into()); return Some(Outcome::NotApplied); }
             Err(e) => { self.note(format!("Test bağlantısı motora kaydedilemedi: {e}")); return Some(Outcome::NotApplied); }
         };
-        let handshake = unless(stop,self.handshake(socket,address,target)).await;
-        let cancelled = self.pipe.request(json!({"cmd":"cancel_probe","probe_id":id})).await;
+        let handshake = unless(|| stop.now(),self.handshake(socket,address,target)).await;
+        let cancelled = unless(|| stop.quitting(),self.pipe.request_once(json!({"cmd":"cancel_probe","probe_id":id}))).await?;
         let handshake = handshake?;
         let applied = match cancelled {
             Ok(reply) => reply["result"] == "modified",
@@ -251,42 +266,42 @@ impl Prober {
     }
 
     /// TCP and TLS with the real host name. Never `Dns`. `None` when stopped.
-    async fn reach(&self, target: Target, addresses: &[Ipv4Addr], stop: Stop<'_>) -> Option<Outcome> {
+    async fn reach(&self, target: Target, addresses: &[Ipv4Addr], strategy: Strategy, stop: Stop<'_>) -> Option<Outcome> {
         let mut outcome = Outcome::Tcp;
         for address in addresses.iter().take(2) {
-            outcome = self.attempt(target,*address,stop).await?;
+            outcome = self.attempt(target,*address,strategy,stop).await?;
             if outcome != Outcome::Tcp { break; }
         }
         // A lost connection looks the same as a block. Only count the failure when other TLS traffic still works.
-        if matches!(outcome,Outcome::Tcp|Outcome::Tls) && let Err(cause) = unless(stop,self.resolve(target)).await? { return Some(cause); }
+        if matches!(outcome,Outcome::Tcp|Outcome::Tls) && let Err(cause) = unless(|| stop.now(),self.resolve(target)).await? { return Some(cause); }
         Some(outcome)
     }
 
-    /// Whether the bypass opens the target, regardless of the DNS of Windows. `None` when stopped.
-    pub async fn check(&self, target: Target, stop: Stop<'_>) -> Option<Outcome> {
-        match unless(stop,self.resolve(target)).await? {
-            Ok(addresses) => self.reach(target,&addresses,stop).await,
+    /// Whether the bypass opens the target with `strategy`, regardless of the DNS of Windows. `None` when stopped.
+    pub async fn check(&self, target: Target, strategy: Strategy, stop: Stop<'_>) -> Option<Outcome> {
+        match unless(|| stop.now(),self.resolve(target)).await? {
+            Ok(addresses) => self.reach(target,&addresses,strategy,stop).await,
             Err(cause) => Some(cause),
         }
     }
 
     /// Like `check`, and also tells whether Windows itself gets a usable address. `None` when stopped.
-    pub async fn diagnose(&self, target: Target, stop: Stop<'_>) -> Option<Outcome> {
+    pub async fn diagnose(&self, target: Target, strategy: Strategy, stop: Stop<'_>) -> Option<Outcome> {
         let system = async {
             match timeout(DNS_LIMIT,lookup_host((target.host(),443))).await {
                 Ok(Ok(found)) => found.map(|address| address.ip()).collect(),
                 _ => Vec::new(),
             }
         };
-        let (system, trusted) = unless(stop,async { tokio::join!(system,self.resolve(target)) }).await?;
+        let (system, trusted) = unless(|| stop.now(),async { tokio::join!(system,self.resolve(target)) }).await?;
         let trusted = match trusted { Ok(trusted) => trusted, Err(cause) => return Some(cause) };
-        let outcome = self.reach(target,&trusted,stop).await?;
+        let outcome = self.reach(target,&trusted,strategy,stop).await?;
         if !matches!(outcome,Outcome::Ok|Outcome::NotApplied) { return Some(outcome); }
         let bad = match judge_dns(&system,&trusted) {
             Dns::Good => false,
             Dns::Bad => true,
             Dns::Unclear(address) =>
-                matches!(self.attempt(target,address,stop).await?,Outcome::Tcp|Outcome::Tls|Outcome::Certificate),
+                matches!(self.attempt(target,address,strategy,stop).await?,Outcome::Tcp|Outcome::Tls|Outcome::Certificate),
         };
         Some(if bad { Outcome::Dns } else { outcome })
     }

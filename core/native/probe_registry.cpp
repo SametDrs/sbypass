@@ -65,6 +65,9 @@ ProbeRegistration ProbeRegistry::register_probe(const ProbeRequest& request, Tim
     if (!enable_ipv6_ && !request.remote_addr.is_ipv4_mapped()) {
         return fail(ProbeError::Ipv6Disabled);
     }
+    if (request.split && request.split->split_mode == TcpSplitMode::None) {
+        return fail(ProbeError::InvalidStrategy);
+    }
     // The browser profile has no domain list, so it cannot be probed.
     if ((request.profile != Profile::Discord && request.profile != Profile::Roblox) ||
         (enabled_profiles_ & profile_bit(request.profile)) == 0) {
@@ -140,7 +143,7 @@ std::optional<ProbeAdmission> ProbeRegistry::admit_hello(
         if (it == entries_.end()) {
             return std::nullopt;
         }
-        admission = ProbeAdmission{it->id, it->request.profile};
+        admission = ProbeAdmission{it->id, it->request.profile, it->request.split};
         ui_pid = ui_pid_;
     }
 

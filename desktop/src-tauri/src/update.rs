@@ -71,7 +71,11 @@ fn percent(received: u64, total: Option<u64>) -> u8 {
     }
 }
 
-fn marker(from: &str, now: u64) -> Value { json!({"from":from, "created":now}) }
+/// `on`: protection was on, or about to be restarted, when the installer took over.
+fn marker(from: &str, on: bool, now: u64) -> Value { json!({"from":from, "on":on, "created":now}) }
+
+/// Markers of earlier versions have no "on" and were only written while protection was on.
+fn was_on(marker: &Value) -> bool { marker["on"].as_bool().unwrap_or(true) }
 
 /// A marker counts only while it is fresh, and only when the version changed or the installer itself reported failure.
 /// The error is the reason for ignoring it.
@@ -82,6 +86,13 @@ fn accept(marker: &Value, current: &str, now: u64, failed: bool) -> Result<(),&'
     Ok(())
 }
 
+/// Whether protection must be on after this launch. The error means an ordinary launch, with the reason when protection
+/// was on before and the user must hear that it did not come back.
+fn decide(marker: &Value, current: &str, now: u64, failed: bool) -> Result<bool,Option<&'static str>> {
+    let on = was_on(marker);
+    accept(marker,current,now,failed).map(|()| on).map_err(|reason| on.then_some(reason))
+}
+
 /// Set at startup when protection was on before an update but is not turned back on. Reported once by [`watch`].
 static NOT_RESUMED: AtomicBool = AtomicBool::new(false);
 
@@ -89,28 +100,33 @@ fn epoch() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_defau
 
 pub fn relaunched_after_failure() -> bool { std::env::args_os().any(|arg| arg == FAILED_ARG) }
 
-/// Consumes the resume marker. True when protection must be turned back on after an update.
-pub fn take_marker(files: &mut Files, prefs: &Value, current: &str, failed: bool) -> bool {
+/// Consumes the resume marker. After an update, tells whether protection was on before it and must be again.
+/// `None` when this launch is an ordinary one.
+pub fn take_marker(files: &mut Files, prefs: &Value, current: &str, failed: bool) -> Option<bool> {
     let marker = match files.read_state(MARKER) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         marker => marker.unwrap_or_default(),
     };
     // Removed before it is acted on: a marker that cannot be removed would resume on every launch.
     if let Err(e) = files.remove_state(MARKER) {
         files.log("WARNING",&format!("Güncelleme işareti silinemedi: {e}"),prefs);
-        return discarded(files,prefs,"işaret silinemedi");
+        if was_on(&marker) { discarded(files,prefs,"işaret silinemedi"); }
+        return None;
     }
-    match accept(&marker,current,epoch(),failed) {
-        Ok(()) => true,
-        Err(reason) => discarded(files,prefs,reason),
+    match decide(&marker,current,epoch(),failed) {
+        Ok(on) => Some(on),
+        Err(reason) => {
+            if let Some(reason) = reason { discarded(files,prefs,reason); }
+            None
+        }
     }
 }
 
-fn discarded(files: &mut Files, prefs: &Value, reason: &str) -> bool {
+/// Reports a marker that asked for protection but is not followed.
+fn discarded(files: &mut Files, prefs: &Value, reason: &str) {
     files.log("WARNING",&format!("Güncellemeden önce açık olan koruma geri açılmadı: {reason}."),prefs);
     // With this setting on, the launch itself starts protection and reports any failure.
     NOT_RESUMED.store(prefs["general"]["auto_connect_on_start"] != true,Ordering::Release);
-    false
 }
 
 /// Tells the user that protection stayed off after an update, unless it was started in the meantime.
@@ -265,10 +281,9 @@ async fn run(app: &AppHandle, update: &Update) -> Result<(),String> {
         let rt: &mut Runtime = &mut guard;
         // A crashed engine waiting for its automatic restart is protection the user still wants.
         let protected = rt.child.is_some() || rt.restart.pending();
-        if protected {
-            rt.files.write_state(MARKER,&marker(&app.package_info().version.to_string(),epoch()))
-                .map_err(|e| format!("Koruma durumu kaydedilemedi: {e}"))?;
-        }
+        // Also written while protection is off: the relaunched app must not turn it on because of `auto_connect_on_start`.
+        rt.files.write_state(MARKER,&marker(&app.package_info().version.to_string(),protected,epoch()))
+            .map_err(|e| format!("Koruma durumu kaydedilemedi: {e}"))?;
         rt.updates.stage = Stage::Installing;
         rt.publish(app);
         protected
@@ -284,7 +299,8 @@ async fn run(app: &AppHandle, update: &Update) -> Result<(),String> {
         {
             let mut guard = state.runtime.lock().await;
             let rt = &mut *guard;
-            if protected && let Err(e) = rt.files.remove_state(MARKER) {
+            // Left behind, it would decide about protection at the next launch.
+            if let Err(e) = rt.files.remove_state(MARKER) {
                 rt.files.log("WARNING",&format!("Güncelleme işareti silinemedi: {e}"),&rt.prefs);
             }
         }
@@ -331,27 +347,49 @@ mod tests {
 
     #[test]
     fn marker_resumes_only_after_a_version_change() {
-        let marker = marker("0.2.0",NOW);
+        let marker = marker("0.2.0",true,NOW);
         assert_eq!(accept(&marker,"0.3.0",NOW + 20,false),Ok(()));
         assert_eq!(accept(&marker,"0.2.0",NOW + 20,false),Err("sürüm değişmedi"));
     }
 
     #[test]
     fn marker_resumes_the_old_version_when_the_installer_reported_failure() {
-        let marker = marker("0.2.0",NOW);
+        let marker = marker("0.2.0",true,NOW);
         assert_eq!(accept(&marker,"0.2.0",NOW + 20,true),Ok(()));
         assert_eq!(accept(&marker,"0.2.0",NOW + MARKER_MAX_AGE + 1,true),Err("işaret eski"));
     }
 
     #[test]
     fn stale_or_malformed_markers_are_ignored() {
-        let fresh = marker("0.2.0",NOW);
+        let fresh = marker("0.2.0",true,NOW);
         assert_eq!(accept(&fresh,"0.3.0",NOW + MARKER_MAX_AGE,false),Ok(()));
         assert_eq!(accept(&fresh,"0.3.0",NOW + MARKER_MAX_AGE + 1,false),Err("işaret eski"));
         assert_eq!(accept(&fresh,"0.3.0",NOW - MARKER_MAX_AGE - 1,false),Err("işaret eski"));
         for broken in [Value::Null,json!([]),json!({"from":"0.2.0"}),json!({"created":NOW}),json!({"from":2,"created":"x"})] {
             assert_eq!(accept(&broken,"0.3.0",NOW,true),Err("işaret okunamadı"));
         }
+    }
+
+    #[test]
+    fn marker_tells_whether_protection_was_on() {
+        assert!(was_on(&marker("0.2.0",true,NOW)));
+        assert!(!was_on(&marker("0.2.0",false,NOW)));
+        assert_eq!(accept(&marker("0.2.0",false,NOW),"0.3.0",NOW,false),Ok(()));
+        // Written by 0.2.0 before "on" existed, or unreadable.
+        for unknown in [json!({"from":"0.2.0","created":NOW}),json!({"on":"false"}),Value::Null] { assert!(was_on(&unknown)); }
+    }
+
+    #[test]
+    fn the_marker_decides_about_protection_only_after_an_update() {
+        let (on, off) = (marker("0.2.0",true,NOW),marker("0.2.0",false,NOW));
+        assert_eq!(decide(&on,"0.3.0",NOW,false),Ok(true));
+        assert_eq!(decide(&off,"0.3.0",NOW,false),Ok(false));
+        assert_eq!(decide(&off,"0.2.0",NOW,true),Ok(false));
+        assert_eq!(decide(&on,"0.2.0",NOW,false),Err(Some("sürüm değişmedi")));
+        assert_eq!(decide(&Value::Null,"0.3.0",NOW,false),Err(Some("işaret okunamadı")));
+        // Protection was off, so there is nothing to report.
+        assert_eq!(decide(&off,"0.2.0",NOW,false),Err(None));
+        assert_eq!(decide(&off,"0.3.0",NOW + MARKER_MAX_AGE + 1,false),Err(None));
     }
 
     #[test]

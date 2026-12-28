@@ -279,6 +279,53 @@ void test_strategy_change_applies_to_next_hello() {
     CHECK(segments(TcpSplitMode::RecordAndSni) == 3);
 }
 
+void test_probe_strategy_leaves_live_config() {
+    const auto packet = tcp_packet(client_hello("discord.com"));
+    DpiEngine engine;
+    const auto process = [&](const std::optional<SplitStrategy>& split) {
+        return engine.process_discord_outbound_packet(
+            packet.data(), static_cast<uint32_t>(packet.size()), 6, 443, Profile::Discord, split);
+    };
+    const auto live = process(std::nullopt);
+    CHECK(live.split_mode == TcpSplitMode::RecordAndSni && live.segments.size() == 3);
+
+    const auto reversed = process(SplitStrategy{TcpSplitMode::SniMiddle, true});
+    const auto forward = process(SplitStrategy{TcpSplitMode::SniMiddle, false});
+    CHECK(reversed.split_mode == TcpSplitMode::SniMiddle && forward.segments.size() == 2);
+    CHECK(reversed.segments == std::vector<Bytes>(forward.segments.rbegin(), forward.segments.rend()));
+    CHECK(process(SplitStrategy{TcpSplitMode::FirstByte, false}).split_mode == TcpSplitMode::FirstByte);
+
+    // Neither the configuration nor the next packet without a strategy is affected.
+    CHECK(engine.config().tcp.split_mode == TcpSplitMode::RecordAndSni);
+    CHECK(engine.config().tcp.reverse_order);
+    CHECK(process(std::nullopt).segments == live.segments);
+
+    auto config = engine.config();
+    config.tcp.enabled = false;
+    engine.update_config(config);
+    CHECK(process(SplitStrategy{}).segments.empty());
+}
+
+void test_strategy_belongs_to_its_probe() {
+    Fixture f;
+    auto first = request();
+    first.split = SplitStrategy{TcpSplitMode::SniMiddle, false};
+    f.add(first);
+    f.add(request(Profile::Discord, kPort + 1));
+    // A retransmission keeps the strategy.
+    for (int i = 0; i < 2; ++i) {
+        const auto chosen = f.hello("discord.com");
+        CHECK(chosen && chosen->split && chosen->split->split_mode == TcpSplitMode::SniMiddle &&
+              !chosen->split->reverse_order);
+    }
+    const auto live = f.hello("discord.com", {.local_port = kPort + 1});
+    CHECK(live && !live->split);
+
+    auto none = request(Profile::Discord, kPort + 2);
+    none.split = SplitStrategy{TcpSplitMode::None, true};
+    CHECK(f.registry.register_probe(none, kStart).error == ProbeError::InvalidStrategy);
+}
+
 struct IpcFixture {
     Fixture probes;
     IpcServer server{
@@ -329,6 +376,47 @@ void test_ipc_register_and_cancel() {
     CHECK(ipc.probes.admit(packet));
 }
 
+void test_ipc_probe_strategy() {
+    const auto line = [](std::string_view strategy) {
+        return R"({"cmd":"register_probe","profile":"discord","local_port":50123,"remote_addr":"198.51.100.1")" +
+            std::string(strategy) + "}";
+    };
+    struct Case { std::string_view name; TcpSplitMode mode; };
+    for (const auto& [name, mode] : {Case{"record_and_sni", TcpSplitMode::RecordAndSni},
+                                     Case{"sni_middle", TcpSplitMode::SniMiddle},
+                                     Case{"first_byte", TcpSplitMode::FirstByte}}) {
+        for (const bool reverse : {true, false}) {
+            IpcFixture ipc;
+            CHECK(ipc.send(line(",\"split_mode\":\"" + std::string(name) + "\",\"reverse_order\":" +
+                                (reverse ? "true" : "false"))) ==
+                  R"({"ok":true,"cmd":"register_probe","probe_id":1,"expires_in_ms":15000})");
+            const auto admitted = ipc.probes.hello("discord.com");
+            CHECK(admitted && admitted->split && admitted->split->split_mode == mode &&
+                  admitted->split->reverse_order == reverse);
+        }
+    }
+
+    IpcFixture ipc;
+    for (const auto strategy : {
+             R"(,"split_mode":"sni_middle")",
+             R"(,"reverse_order":true)",
+             R"(,"split_mode":"sni_middle","x":true)",
+             R"(,"reverse_order":true,"x":"sni_middle")",
+             R"(,"split_mode":"sni_middle","reverse_order":true,"x":1)",
+             R"(,"split_mode":"none","reverse_order":true)",
+             R"(,"split_mode":"sni","reverse_order":true)",
+             R"(,"split_mode":"SNI_MIDDLE","reverse_order":true)",
+             R"(,"split_mode":"","reverse_order":true)",
+             R"(,"split_mode":2,"reverse_order":true)",
+             R"(,"split_mode":null,"reverse_order":true)",
+             R"(,"split_mode":"sni_middle","reverse_order":"true")",
+             R"(,"split_mode":"sni_middle","reverse_order":1)",
+             R"(,"split_mode":"sni_middle","reverse_order":null)"}) {
+        CHECK(ipc.fails_with(line(strategy), "invalid_request"));
+    }
+    CHECK(ipc.fails_with(R"({"cmd":"cancel_probe","probe_id":1})", "unknown_probe"));
+}
+
 void test_ipc_validation() {
     IpcFixture ipc;
     constexpr std::string_view ip = "\"198.51.100.1\"";
@@ -375,6 +463,9 @@ struct Registrar {
         sbypass_test::register_test("probe_wrong_sni_and_profile", &test_wrong_sni_and_profile);
         sbypass_test::register_test("probe_owner_check", &test_owner_check);
         sbypass_test::register_test("strategy_change_next_hello", &test_strategy_change_applies_to_next_hello);
+        sbypass_test::register_test("probe_strategy_leaves_live_config", &test_probe_strategy_leaves_live_config);
+        sbypass_test::register_test("probe_strategy_belongs_to_its_probe", &test_strategy_belongs_to_its_probe);
+        sbypass_test::register_test("probe_ipc_strategy", &test_ipc_probe_strategy);
         sbypass_test::register_test("probe_ipc_register_and_cancel", &test_ipc_register_and_cancel);
         sbypass_test::register_test("probe_ipc_validation", &test_ipc_validation);
     }

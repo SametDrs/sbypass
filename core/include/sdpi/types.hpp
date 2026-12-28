@@ -49,6 +49,12 @@ enum class TcpSplitMode : uint8_t {
     RecordAndSni = 3, // 3 segments: [0..2), [2..sni_mid), [sni_mid..N)
 };
 
+// How a ClientHello is split; the part of the TCP strategy a connection test can choose.
+struct SplitStrategy {
+    TcpSplitMode split_mode{TcpSplitMode::RecordAndSni};
+    bool reverse_order{true};
+};
+
 // Decoy ClientHello sent ahead of the real (split) one. The decoy carries a
 // scrambled SNI and is crafted so the server discards it while a stateless or
 // first-packet DPI box consumes it.

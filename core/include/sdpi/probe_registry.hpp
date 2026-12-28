@@ -28,12 +28,15 @@ struct ProbeRequest {
     Profile profile{Profile::Discord};
     uint16_t local_port{0};
     IpAddress128 remote_addr{};
+    // Used for this connection instead of the live strategy, which stays unchanged.
+    std::optional<SplitStrategy> split{};
 };
 
 enum class ProbeError : uint8_t {
     Unavailable, // Engine not active, or no verified UI process
     InvalidPort,
     InvalidAddress,
+    InvalidStrategy, // A strategy that does not split
     ProfileDisabled,
     Ipv6Disabled,
     PortBusy,
@@ -56,6 +59,7 @@ struct ProbeRegistration {
 struct ProbeAdmission {
     uint64_t id{0};
     Profile profile{Profile::Discord};
+    std::optional<SplitStrategy> split{};
 };
 
 struct ProbeCounters {

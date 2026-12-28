@@ -343,15 +343,41 @@ std::optional<IpAddress128> parse_ip_literal(const std::string& text) {
     return address;
 }
 
+// The strategy of a probe request: both fields with exact values. Unlike 'update_config'
+// it takes no aliases and no 'none', which would test nothing.
+std::optional<SplitStrategy> read_probe_strategy(const JsonFields& fields) {
+    const auto mode = fields.find("split_mode");
+    const auto reverse = fields.find("reverse_order");
+    if (mode == fields.end() || mode->second.kind != JsonValKind::String ||
+        reverse == fields.end() || reverse->second.kind != JsonValKind::Bool) {
+        return std::nullopt;
+    }
+    for (const auto candidate :
+         {TcpSplitMode::RecordAndSni, TcpSplitMode::SniMiddle, TcpSplitMode::FirstByte}) {
+        if (mode->second.str == to_string(candidate)) {
+            return SplitStrategy{candidate, reverse->second.boolean};
+        }
+    }
+    return std::nullopt;
+}
+
 std::string handle_register_probe(const JsonFields& fields, const IpcProbeCallbacks& callbacks) {
     ProbeRequest request{};
     const auto profile = fields.find("profile");
     const auto remote = fields.find("remote_addr");
-    if (fields.size() != 4 || profile == fields.end() || remote == fields.end() ||
+    const bool has_strategy = fields.size() == 6;
+    if ((fields.size() != 4 && !has_strategy) || profile == fields.end() || remote == fields.end() ||
         fields.find("local_port") == fields.end() ||
         profile->second.kind != JsonValKind::String || remote->second.kind != JsonValKind::String) {
         return make_probe_error(
             "invalid_request", "Tam olarak 'profile', 'local_port' ve 'remote_addr' gerekli.");
+    }
+    if (has_strategy) {
+        request.split = read_probe_strategy(fields);
+        if (!request.split) {
+            return make_probe_error(
+                "invalid_request", "'split_mode' ve 'reverse_order' birlikte ve gecerli olmalidir.");
+        }
     }
     if (profile->second.str == "discord") {
         request.profile = Profile::Discord;
@@ -382,6 +408,8 @@ std::string handle_register_probe(const JsonFields& fields, const IpcProbeCallba
             return make_probe_error("invalid_port", "'local_port' 1024-65535 olmalidir.");
         case ProbeError::InvalidAddress:
             return make_probe_error("invalid_address", "'remote_addr' test edilebilir bir adres degil.");
+        case ProbeError::InvalidStrategy:
+            return make_probe_error("invalid_request", "'split_mode' bir bolme modu olmalidir.");
         case ProbeError::ProfileDisabled:
             return make_probe_error("profile_disabled", "Bu profil motorda acik degil.");
         case ProbeError::Ipv6Disabled:

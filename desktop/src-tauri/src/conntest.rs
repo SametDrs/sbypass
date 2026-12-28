@@ -2,9 +2,10 @@
 //!
 //! Every test holds `Shared::ops` from start to end. Tests therefore never overlap each other or a start, stop, save
 //! or quit, and only a crash can change the engine under them. They give way instead: `preempted` ends a test
-//! within moments, and whatever ended it, the engine gets a defined strategy back before `ops` is released.
+//! within moments. A test never changes the strategy of the engine: each of its connections is registered with the
+//! strategy to try. The engine gets another strategy only once that one has proven itself.
 
-use crate::{claim, engine::{self, Engine}, fallback::{self, Monitor, Round, Search, Strategy, Verdict}, ipc::Pipe,
+use crate::{claim, engine::{self, Engine}, fallback::{self, Round, Search, Strategy, Verdict}, ipc::Pipe,
     probe::{Outcome, Prober, Stop, Target}, Phase, Runtime, Shared};
 use serde_json::{json, Value};
 use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
@@ -14,7 +15,9 @@ use tauri::{AppHandle, Manager};
 const LIMIT: Duration = Duration::from_secs(90);
 
 const SWITCHED: &str = "Yedek bağlantı stratejisi devrede";
-const NOTHING_WORKS: &str = "Hiçbir bağlantı stratejisi engeli aşamadı. Ayarlarınızdaki strateji kullanılıyor.";
+const NOTHING_WORKS: &str = "Hiçbir bağlantı stratejisiyle bağlantı kurulamadı. Engel aşılamıyor ya da hizmet geçici olarak çalışmıyor olabilir.";
+/// See `fallback::names_often_missing`.
+pub const NAMES_MISSING: &str = "Bazı uygulamalar site adını ilk pakete sığdıramıyor. Bağlantı testi başarılı olsa da bu bağlantılarda engel aşılamayabilir.";
 
 /// True when a test must end: an operation of the user waits for `ops`, or the engine or an update needs it.
 fn preempted(state: &Shared) -> bool {
@@ -46,14 +49,13 @@ fn running(rt: &Runtime) -> bool { rt.phase == Phase::Running && rt.child.is_som
 struct Job {
     pipe: Arc<Pipe>,
     generation: u64,
-    prefs: Value,
     targets: Vec<Target>,
     configured: Strategy,
     current: Strategy,
     prober: Prober,
 }
 
-/// How trying the other strategies ended. The engine still uses the last one tried.
+/// How trying the other strategies ended.
 enum Tried { Found(Strategy,Round), Nothing, Offline, Aborted }
 
 impl Job {
@@ -66,60 +68,64 @@ impl Job {
             (pipe, rt.generation, rt.effective(), fallback::strategy(&rt.prefs["tcp_strategy"]))
         };
         let prober = Prober::new(pipe.clone()).map_err(|e| format!("Bağlantı testi hazırlanamadı: {e}"))?;
-        Ok(Self { pipe, generation, targets: targets(&prefs), current: fallback::strategy(&prefs["tcp_strategy"]), configured, prefs, prober })
+        Ok(Self { pipe, generation, targets: targets(&prefs), current: fallback::strategy(&prefs["tcp_strategy"]), configured, prober })
     }
 
-    /// Checks all targets at the same time. `None` when stopped.
-    async fn round(&self, full: bool, stop: Stop<'_>) -> Option<Round> {
+    /// Checks all targets at the same time, using `strategy` for these connections only. `None` when stopped.
+    async fn round(&self, state: &Shared, strategy: Strategy, full: bool, stop: Stop<'_>) -> Option<Round> {
         let one = async |target: Option<&Target>| match target {
-            Some(target) if full => self.prober.diagnose(*target,stop).await.map(|outcome| Some((*target,outcome))),
-            Some(target) => self.prober.check(*target,stop).await.map(|outcome| Some((*target,outcome))),
+            Some(target) if full => self.prober.diagnose(*target,strategy,stop).await.map(|outcome| Some((*target,outcome))),
+            Some(target) => self.prober.check(*target,strategy,stop).await.map(|outcome| Some((*target,outcome))),
             None => Some(None),
         };
         const { assert!(Target::ALL.len() == 2); }
         let (first, second) = tokio::join!(one(self.targets.first()),one(self.targets.get(1)));
-        Some([first?,second?].into_iter().flatten().collect())
+        let round = [first?,second?].into_iter().flatten().collect::<Round>();
+        self.report(state,strategy,&round).await;
+        Some(round)
     }
 
-    async fn configure(&self, strategy: Strategy) -> Result<(),String> {
-        let mut prefs = self.prefs.clone();
-        prefs["tcp_strategy"]["split_mode"] = json!(strategy.0);
-        prefs["tcp_strategy"]["reverse_order"] = json!(strategy.1);
-        engine::configure(&self.pipe,&prefs).await
-    }
-
-    /// Tries the other strategies on the live engine. The caller must call `settle` afterwards, whatever this returns.
+    /// Tries the other strategies with test connections. What it finds opened its targets in two rounds and lost nothing
+    /// of `first`.
     async fn search(&self, state: &Shared, first: Round, stop: Stop<'_>) -> Tried {
-        {
-            let mut rt = state.runtime.lock().await;
-            if rt.generation != self.generation { return Tried::Aborted; }
-            rt.unsettled = true;
-        }
         let mut search = Search::new(self.current,self.configured,first);
+        let mut tested = true;
         while let Some(strategy) = search.next() {
-            if stop() { return Tried::Aborted; }
-            if let Err(e) = self.configure(strategy).await {
-                self.log(state,"WARNING",&format!("Bağlantı stratejisi denenemedi ({}): {e}",fallback::label(strategy))).await;
-                return Tried::Aborted;
-            }
-            let Some(round) = self.round(false,stop).await else { return Tried::Aborted; };
-            self.report(state,strategy,&round).await;
+            let Some(round) = self.round(state,strategy,false,stop).await else { return Tried::Aborted; };
             if fallback::verdict(&round) == Verdict::Offline { return Tried::Offline; }
-            search.record(strategy,round);
+            tested &= search.tested(&round);
+            if !search.promising(&round) { continue; }
+            let Some(again) = self.round(state,strategy,false,stop).await else { return Tried::Aborted; };
+            if fallback::verdict(&again) == Verdict::Offline { return Tried::Offline; }
+            tested &= search.tested(&again);
+            search.record(strategy,&round,&again);
         }
-        search.best().map_or(Tried::Nothing,|(strategy,round)| Tried::Found(strategy,round))
+        // Nothing may be changed for a test that was stopped in the meantime.
+        if stop.now() { return Tried::Aborted; }
+        match search.best() {
+            Some((strategy,round)) => Tried::Found(strategy,round),
+            None if tested => Tried::Nothing,
+            // "Nothing works" would be a guess: the engine did not take part in every test.
+            None => Tried::Aborted,
+        }
     }
 
-    /// Makes `strategy` the runtime strategy and applies it. If the engine does not confirm, `watch` applies it again.
-    /// False when this engine is gone.
-    async fn settle(&self, state: &Shared, strategy: Strategy) -> bool {
-        let applied = self.configure(strategy).await;
+    /// Makes a strategy found by `search` the runtime strategy and applies it to all traffic. If the engine does not
+    /// confirm, `watch` applies it again. False when this engine is gone.
+    async fn adopt(&self, state: &Shared, strategy: Strategy) -> bool {
+        let effective = {
+            let mut rt = state.runtime.lock().await;
+            if rt.generation != self.generation { return false; }
+            rt.strategy = (strategy != self.configured).then_some(strategy);
+            rt.unsettled = true;
+            rt.effective()
+        };
+        let applied = self.pipe.request_once(engine::config_request(&effective)).await;
         let mut guard = state.runtime.lock().await;
         let rt = &mut *guard;
         if rt.generation != self.generation { return false; }
-        rt.strategy = (strategy != self.configured).then_some(strategy);
         rt.unsettled = applied.is_err();
-        if let Err(e) = applied { rt.files.log("WARNING",&format!("Bağlantı stratejisi geri yüklenemedi, yeniden denenecek: {e}"),&rt.prefs); }
+        if let Err(e) = applied { rt.files.log("WARNING",&format!("Bağlantı stratejisi uygulanamadı, yeniden denenecek: {e}"),&rt.prefs); }
         true
     }
 
@@ -138,7 +144,7 @@ impl Job {
 }
 
 /// Sets or clears the warning of the fallback without touching a warning from elsewhere.
-fn warn(rt: &mut Runtime, message: Option<String>) {
+pub fn warn(rt: &mut Runtime, message: Option<String>) {
     match message {
         Some(message) => rt.warning = message,
         None if rt.warning.starts_with(SWITCHED) || rt.warning == NOTHING_WORKS => rt.warning.clear(),
@@ -146,11 +152,26 @@ fn warn(rt: &mut Runtime, message: Option<String>) {
     }
 }
 
+fn switched(strategy: Strategy) -> String { format!("{SWITCHED} ({}).",fallback::label(strategy)) }
+
+/// The warning after a healthy test: only an active override is still worth telling. `None` when `warning` can stay.
+fn healthy_warning(warning: &str, strategy: Option<Strategy>) -> Option<String> {
+    let outdated = warning == NOTHING_WORKS || strategy.is_none() && warning.starts_with(SWITCHED);
+    outdated.then(|| strategy.map(switched).unwrap_or_default())
+}
+
+fn healthy(app: &AppHandle, rt: &mut Runtime) {
+    if let Some(warning) = healthy_warning(&rt.warning,rt.strategy) {
+        rt.warning = warning;
+        rt.publish(app);
+    }
+}
+
 struct Running<'a>(&'a AtomicBool);
 impl Drop for Running<'_> { fn drop(&mut self) { self.0.store(false,Ordering::Release); } }
 
-/// The test the user asked for. Never leaves another strategy active, except that an override which stopped working
-/// gives way to the user's own strategy when that works.
+/// The test the user asked for. Another strategy is only suggested, except that an override which stopped working gives
+/// way to the user's own strategy when that works.
 pub async fn run(app: &AppHandle) -> Result<Value,String> {
     let state = app.state::<Shared>();
     let state = state.inner();
@@ -165,33 +186,35 @@ pub async fn run(app: &AppHandle) -> Result<Value,String> {
     }
     let job = Job::begin(state).await?;
     let started = Instant::now();
-    let stop = || state.test_cancelled.load(Ordering::Acquire) || started.elapsed() > LIMIT || preempted(state);
+    let wanted = || state.test_cancelled.load(Ordering::Acquire) || started.elapsed() > LIMIT || preempted(state);
+    let stop = Stop { wanted: &wanted, quitting: &state.quitting };
     let stopped = || -> String {
         if state.test_cancelled.load(Ordering::Acquire) { "Bağlantı testi iptal edildi." }
         else if started.elapsed() > LIMIT { "Bağlantı testi zaman aşımına uğradı." }
         else { "Bağlantı testi başka bir işlem nedeniyle durduruldu." }.into()
     };
 
-    let mut shown = job.round(true,&stop).await.ok_or_else(stopped)?;
-    job.report(state,job.current,&shown).await;
+    let mut shown = job.round(state,job.current,true,stop).await.ok_or_else(stopped)?;
     let mut suggestion = None;
     let mut fixed = Vec::new();
     if fallback::verdict(&shown) == Verdict::Blocked {
         // Once more, so that a single lost connection does not count as a block.
-        let again = job.round(false,&stop).await.ok_or_else(stopped)?;
-        job.report(state,job.current,&again).await;
+        let again = job.round(state,job.current,false,stop).await.ok_or_else(stopped)?;
+        let blocked = fallback::confirmed_block(&shown,&again);
         for (shown, again) in shown.iter_mut().zip(&again) { if shown.1 == Outcome::Tls { *shown = *again; } }
-        if fallback::verdict(&again) == Verdict::Blocked {
-            let tried = job.search(state,again,&stop).await;
+        if let Some(blocked) = blocked {
+            let tried = job.search(state,blocked,stop).await;
             let own = matches!(&tried,Tried::Found(strategy,_) if *strategy == job.configured);
-            let same_engine = job.settle(state,if own {job.configured} else {job.current}).await;
+            if own && !job.adopt(state,job.configured).await { return Err(stopped()); }
             {
                 let mut rt = state.runtime.lock().await;
-                if same_engine {
+                if rt.generation == job.generation {
                     // The automatic fallback, if enabled, looks at the block itself soon.
-                    rt.monitor = Monitor::default();
-                    if own { warn(&mut rt,None); }
-                    rt.publish(app);
+                    rt.monitor.again();
+                    if own {
+                        warn(&mut rt,None);
+                        rt.publish(app);
+                    }
                 }
             }
             match tried {
@@ -202,17 +225,22 @@ pub async fn run(app: &AppHandle) -> Result<Value,String> {
                 }
                 Tried::Nothing => {}
                 Tried::Offline => for (_, outcome) in &mut shown { *outcome = Outcome::Offline; },
-                Tried::Aborted if stop() => return Err(stopped()),
+                Tried::Aborted if stop.now() => return Err(stopped()),
                 Tried::Aborted => return Err("Diğer bağlantı stratejileri denenemedi. Ayrıntılar log klasöründe.".into()),
             }
         }
     }
-    // The override of the automatic fallback works, but would be gone after a restart.
-    if suggestion.is_none() && job.current != job.configured && fallback::verdict(&shown) == Verdict::Healthy {
-        let active = state.runtime.lock().await.strategy == Some(job.current);
-        if active { suggestion = Some((job.current,true)); }
-    }
+    let note = {
+        let mut rt = state.runtime.lock().await;
+        if rt.generation == job.generation && fallback::verdict(&shown) == Verdict::Healthy {
+            healthy(app,&mut rt);
+            // The override of the automatic fallback works, but would be gone after a restart.
+            if job.current != job.configured && rt.strategy == Some(job.current) { suggestion = Some((job.current,true)); }
+        }
+        fallback::names_often_missing(&rt.status["stats"]).then_some(NAMES_MISSING)
+    };
     Ok(json!({
+        "note": note,
         "profiles": shown.iter().map(|(target,outcome)| json!({"id":target.profile(),"outcome":outcome,"fixed":fixed.contains(target)})).collect::<Vec<_>>(),
         "suggestion": suggestion.map(|(strategy,active)| json!({"split_mode":strategy.0,"reverse_order":strategy.1,
             "label":fallback::label(strategy),"active":active})),
@@ -241,20 +269,22 @@ async fn tick(app: &AppHandle, state: &Shared) {
     };
     // Skipped, and tried again on the next tick, while an operation is running.
     let Ok(_ops) = state.ops.try_lock() else { return; };
-    if unsettled { restore(state).await; return; }
+    if state.quitting.load(Ordering::Acquire) { return; }
+    if unsettled { reapply(state).await; return; }
     if preempted(state) { return; }
     check(app,state).await;
 }
 
-/// Applies the wanted strategy after an earlier attempt was not confirmed. Caller must hold `Shared::ops`.
-async fn restore(state: &Shared) {
+/// Applies the settings and the runtime strategy again after an earlier attempt was not confirmed.
+/// Caller must hold `Shared::ops`.
+async fn reapply(state: &Shared) {
     let (pipe, generation, wanted) = {
         let rt = state.runtime.lock().await;
         if !running(&rt) || !rt.unsettled { return; }
         let Some(pipe) = rt.child.as_ref().map(Engine::pipe) else { return; };
         (pipe, rt.generation, rt.effective())
     };
-    let applied = engine::configure(&pipe,&wanted).await.is_ok();
+    let applied = pipe.request_once(engine::config_request(&wanted)).await.is_ok();
     let mut rt = state.runtime.lock().await;
     if rt.generation == generation && applied { rt.unsettled = false; }
 }
@@ -272,38 +302,29 @@ async fn check(app: &AppHandle, state: &Shared) {
         }
     };
     let started = Instant::now();
-    let stop = || started.elapsed() > LIMIT || preempted(state);
-    let round = job.round(false,&stop).await;
-    if let Some(round) = &round { job.report(state,job.current,round).await; }
-    {
+    let wanted = || started.elapsed() > LIMIT || preempted(state);
+    let stop = Stop { wanted: &wanted, quitting: &state.quitting };
+    let round = job.round(state,job.current,false,stop).await;
+    let first = {
         let mut guard = state.runtime.lock().await;
         let rt = &mut *guard;
         if rt.generation != job.generation { return; }
         let now = Instant::now();
-        let Some(round) = &round else { rt.monitor.postpone(now); return; };
-        let verdict = fallback::verdict(round);
-        if verdict == Verdict::Healthy && rt.strategy.is_none() && !rt.warning.is_empty() {
-            warn(rt,None);
-            rt.publish(app);
-        }
-        if !rt.monitor.observe(verdict,now) { return; }
-    }
-    let first = round.unwrap_or_default();
-    let tried = job.search(state,first.clone(),&stop).await;
-    let next = match &tried {
-        Tried::Found(strategy,_) => *strategy,
-        Tried::Nothing => fallback::without_better(job.current,job.configured,&first),
-        Tried::Offline | Tried::Aborted => job.current,
+        let Some(round) = round else { rt.monitor.postpone(now); return; };
+        if fallback::verdict(&round) == Verdict::Healthy { healthy(app,rt); }
+        let Some(first) = rt.monitor.check(round,now) else { return; };
+        first
     };
-    if !job.settle(state,next).await { return; }
+    let tried = job.search(state,first.clone(),stop).await;
+    if let Tried::Found(strategy,_) = &tried && !job.adopt(state,*strategy).await { return; }
     let mut guard = state.runtime.lock().await;
     let rt = &mut *guard;
     if rt.generation != job.generation { return; }
     let now = Instant::now();
     let warning = match tried {
-        Tried::Found(_,round) => {
+        Tried::Found(strategy,round) => {
             rt.monitor.tried(fallback::verdict(&round) == Verdict::Healthy,now);
-            (next != job.configured).then(|| format!("{SWITCHED} ({}).",fallback::label(next)))
+            (strategy != job.configured).then(|| switched(strategy))
         }
         Tried::Nothing => {
             rt.monitor.tried(false,now);
@@ -334,6 +355,19 @@ mod tests {
         assert_eq!(targets(&prefs),[Target::Roblox]);
         prefs["profiles"] = json!({"discord":false,"roblox":false,"browsers":true});
         assert!(obstacle(true,&prefs).unwrap().contains("Tarayıcı"));
+    }
+
+    #[test]
+    fn a_healthy_test_ends_outdated_warnings() {
+        let strategy = ("sni_middle",true);
+        assert_eq!(healthy_warning(NOTHING_WORKS,None),Some(String::new()));
+        assert_eq!(healthy_warning(NOTHING_WORKS,Some(strategy)),Some(switched(strategy)));
+        assert_eq!(healthy_warning(&switched(strategy),None),Some(String::new()));
+        assert_eq!(healthy_warning(&switched(strategy),Some(strategy)),None);
+        for other in ["","Ayarlar kaydedildi."] {
+            assert_eq!(healthy_warning(other,None),None);
+            assert_eq!(healthy_warning(other,Some(strategy)),None);
+        }
     }
 
     #[test]

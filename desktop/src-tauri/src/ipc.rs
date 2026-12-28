@@ -3,6 +3,8 @@ use std::{io, os::windows::io::AsRawHandle, time::Duration};
 use tokio::{net::windows::named_pipe::{ClientOptions, NamedPipeClient}, sync::Mutex, time::timeout};
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
+const TIMED_OUT: &str = "Motor yanıtı zaman aşımına uğradı.";
+
 pub struct Pipe {
     path: String,
     pid: u32,
@@ -26,13 +28,21 @@ impl Pipe {
         Ok(client)
     }
 
-    pub async fn request(&self, payload: Value) -> Result<Value,String> {
-        let mut bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    pub async fn request(&self, payload: Value) -> Result<Value,String> { self.send(&payload,2).await }
+
+    /// A single attempt that takes at most a second, including the wait for another request.
+    /// After a timeout it is unknown whether the engine acted on the request.
+    pub async fn request_once(&self, payload: Value) -> Result<Value,String> {
+        timeout(Duration::from_secs(1),self.send(&payload,1)).await.unwrap_or_else(|_| Err(TIMED_OUT.into()))
+    }
+
+    async fn send(&self, payload: &Value, attempts: u32) -> Result<Value,String> {
+        let mut bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         if bytes.len() > 8192 { return Err("Motor isteği çok büyük.".into()); }
         let mut slot = self.connection.lock().await;
         let mut error = String::new();
-        for attempt in 0..2 {
+        for attempt in 0..attempts {
             if attempt != 0 { tokio::time::sleep(Duration::from_millis(60)).await; }
             // Taking ownership ensures cancellation cannot leave a partial reply in the cache.
             let client = match slot.take().map_or_else(|| self.open(), Ok) {
@@ -50,7 +60,7 @@ impl Pipe {
                     return Ok(reply);
                 }
                 Ok(Err(e)) => error = e.to_string(),
-                Err(_) => error = "Motor yanıtı zaman aşımına uğradı.".into(),
+                Err(_) => error = TIMED_OUT.into(),
             }
         }
         Err(error)
@@ -82,5 +92,28 @@ async fn exchange(pipe: &NamedPipeClient, mut request: &[u8]) -> io::Result<Valu
         if chunk[..n].contains(&b'\n') {
             return serde_json::from_slice(&line).map_err(io::Error::other);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Instant;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    #[tokio::test]
+    async fn a_single_request_never_waits_long_for_a_silent_engine() {
+        let pipe = Pipe { path: format!(r"\\.\pipe\sbypass.Test.{}",std::process::id()), pid: std::process::id(), connection: Mutex::new(None) };
+        let _silent = ServerOptions::new().first_pipe_instance(true).create(&pipe.path).unwrap();
+        let started = Instant::now();
+        // The second request also has to wait for the first one.
+        let (status, probe) = tokio::join!(pipe.request(json!({"cmd":"get_status"})),async {
+            let reply = pipe.request_once(json!({"cmd":"cancel_probe","probe_id":1})).await;
+            (reply,started.elapsed())
+        });
+        assert!(status.is_err());
+        assert_eq!(probe.0,Err(TIMED_OUT.to_owned()));
+        assert!(probe.1 < Duration::from_millis(1500),"{:?}",probe.1);
     }
 }

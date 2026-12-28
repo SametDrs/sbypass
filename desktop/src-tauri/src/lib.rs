@@ -46,8 +46,10 @@ struct Runtime {
     monitor: fallback::Monitor,
     /// Active runtime-only fallback strategy. Never persisted to settings.
     strategy: Option<fallback::Strategy>,
-    /// The engine may be using another strategy than `effective`, because a test left it so or a restore failed.
+    /// The engine may be using another strategy than `effective`, because it did not confirm the last change.
     unsettled: bool,
+    /// The log already tells that many ClientHellos of this engine run hold no host name in their first segment.
+    names_missing: bool,
     /// Automatic restarts after an unexpected engine exit. A restart is only pending while `child` is `None`.
     restart: Restart,
     updates: update::Updates,
@@ -190,7 +192,7 @@ async fn toast(app: &AppHandle, message: impl Into<String>) {
     }
 }
 
-/// Takes `Shared::ops` for the user. A running connection test restores the strategy and releases it first.
+/// Takes `Shared::ops` for the user. A running connection test ends and releases it first.
 async fn claim(state: &Shared) -> MutexGuard<'_,()> {
     struct Waiting<'a>(&'a AtomicUsize);
     impl Drop for Waiting<'_> { fn drop(&mut self) { self.0.fetch_sub(1,Ordering::AcqRel); } }
@@ -219,6 +221,7 @@ async fn start_op(app: &AppHandle, launch_discord: bool) -> Result<(),Failure> {
         rt.monitor = fallback::Monitor::default();
         rt.strategy = None;
         rt.unsettled = false;
+        rt.names_missing = false;
         rt.bump();
         rt.transition(app,Phase::Starting);
         let log_file = rt.files.log_file("engine.log").map_err(|e| format!("Motor günlük dosyası kullanılamıyor: {e}"));
@@ -357,11 +360,15 @@ async fn save_op(app: &AppHandle, next: Value) -> Action {
         let restart = rt.child.as_ref().is_some_and(|child| child.requires_restart(&next));
         // An explicit strategy change or disabling auto-fallback drops the runtime-only override.
         let drop_override = rt.prefs["tcp_strategy"] != next["tcp_strategy"] || next["general"]["auto_fallback"] != true;
-        if drop_override && rt.strategy.take().is_some() { rt.warning.clear(); }
+        if drop_override {
+            rt.strategy = None;
+            // What the fallback told about the old settings, with or without an override.
+            conntest::warn(rt,None);
+            rt.monitor = fallback::Monitor::default();
+        } else { rt.monitor.again(); }
         rt.prefs = next;
         // The engine may still use a dropped override until it confirms the new configuration below.
         rt.unsettled = rt.child.is_some();
-        rt.monitor = fallback::Monitor::default();
         rt.files.log("INFO","Ayarlar kaydedildi.",&rt.prefs);
         rt.publish(app);
         (restart, rt.child.as_ref().map(Engine::pipe), rt.effective())
@@ -463,6 +470,10 @@ async fn poll(app: &AppHandle) {
                 rt.polls = rt.polls.wrapping_add(1);
                 if let Some(ms) = measured { rt.ping = ms; }
                 rt.status = live;
+                if !rt.names_missing && fallback::names_often_missing(&rt.status["stats"]) {
+                    rt.names_missing = true;
+                    rt.files.log("WARNING",conntest::NAMES_MISSING,&rt.prefs);
+                }
                 rt.publish(app);
                 return;
             }
@@ -580,7 +591,7 @@ async fn open_logs_folder(app: AppHandle) -> Action {
 }
 #[tauri::command]
 fn open_github(app: AppHandle) -> Action {
-    app.opener().open_url("https://github.com/SametDrs",None::<&str>).map_err(|e|e.to_string())
+    app.opener().open_url("https://github.com/SametDrs/sbypass",None::<&str>).map_err(|e|e.to_string())
 }
 
 fn begin_quit(app: &AppHandle) {
@@ -615,11 +626,11 @@ pub fn run() {
             let connect = prefs["general"]["auto_connect_on_start"] == true;
             files.log("INFO","sbypass başlatıldı.",&prefs);
             let update_failed = update::relaunched_after_failure();
-            let resume_protection = update::take_marker(&mut files,&prefs,&app.package_info().version.to_string(),update_failed);
+            let before_update = update::take_marker(&mut files,&prefs,&app.package_info().version.to_string(),update_failed);
             let updates = update::Updates::load(&files,update_failed);
             let runtime = Runtime { files,resources:app.path().resource_dir()?,prefs,phase:Phase::Stopped,child:None,
                 status:json!({}),error:String::new(),warning,ping:None,polls:0,revision:0,generation:0,
-                monitor:fallback::Monitor::default(),strategy:None,unsettled:false,restart:Restart::default(),updates };
+                monitor:fallback::Monitor::default(),strategy:None,unsettled:false,names_missing:false,restart:Restart::default(),updates };
             app.manage(Shared {latest:RwLock::new(runtime.snapshot()),runtime:Mutex::new(runtime),ops:Mutex::new(()),
                 wanted:0.into(),testing:false.into(),test_cancelled:false.into(),
                 loaded:false.into(),hide_notified:false.into(),quitting:false.into(),finished:false.into()});
@@ -628,8 +639,12 @@ pub fn run() {
             tauri::async_runtime::spawn(update::watch(app.clone()));
             tauri::async_runtime::spawn(conntest::watch(app.clone()));
             tauri::async_runtime::spawn(async move {
-                if resume_protection { resume(&app).await; }
-                else if connect { let _ = start_engine(app.clone()).await; }
+                match before_update {
+                    Some(true) => resume(&app).await,
+                    // An update is not an app start: protection the user turned off stays off.
+                    Some(false) => {}
+                    None => if connect { let _ = start_engine(app.clone()).await; },
+                }
                 let mut timer = tokio::time::interval(Duration::from_secs(1));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
