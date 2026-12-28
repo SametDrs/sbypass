@@ -16,6 +16,11 @@ struct TlsClientHelloInfo {
     uint32_t sni_host_offset{0};
     uint16_t sni_host_length{0};
 
+    // The ClientHello continues past this TCP segment and no server_name extension
+    // was read before the cut, so the SNI may be in a later segment. Never set
+    // together with has_sni, for a hello that is complete, or for a malformed one.
+    bool sni_beyond_segment{false};
+
     // Returns midpoint byte offset inside the SNI host_name, or 0 if no SNI was
     // found within the current TCP segment.
     [[nodiscard]] constexpr uint32_t sni_split_offset() const noexcept {

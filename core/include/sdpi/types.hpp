@@ -199,10 +199,16 @@ struct EngineStatsSnapshot {
     uint64_t packets_non_discord_passthrough{0};
     uint64_t packets_unknown_passthrough{0};
     uint64_t packets_modified{0};
-    uint64_t packets_non_discord_modified{0}; // Hard safety invariant: MUST always be 0
+    // Subset of packets_modified (TLS splits and QUIC drops; DNS fixes are scoped by
+    // domain, not process, and are not included). Ownership is measured against the
+    // Windows socket tables, independently of the flow table that allowed the change.
+    uint64_t packets_non_discord_modified{0}; // Owned by a non-target process; expected 0
+    uint64_t packets_modified_owner_unknown{0}; // Owner could not be measured
 
     // Phase 3 DPI Engine counters
     uint64_t tls_client_hellos_detected{0};
+    // Subset of the above: the SNI may lie in a later TCP segment.
+    uint64_t tls_client_hellos_sni_missing{0};
     uint64_t tcp_packets_segmented{0};
     uint64_t tcp_segments_injected{0};
     uint64_t quic_packets_dropped_discord{0};

@@ -41,7 +41,7 @@ Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil a
 
 ## 🚀 Öne Çıkan Özellikler
 
-- **Süreç Bazlı İzolasyon:** Hedef süreçler exe adı ve Authenticode imzacısıyla doğrulanır. Profil dışı uygulamaların paketleri asla değiştirilmez (`packets_non_discord_modified == 0`).
+- **Süreç Bazlı İzolasyon:** Hedef süreçler exe adı ve Authenticode imzacısıyla doğrulanır. Profil dışı uygulamaların TCP ve QUIC paketleri değiştirilmez; bu, Windows bağlantı tablosundan ayrıca ölçülür (`packets_non_discord_modified`). DNS düzeltme süreç değil alan adı bazlıdır.
 - **Zehirli DNS Koruması:** ISS'nin döndürdüğü engel sayfası adresleri yakalanır ve DNS-over-HTTPS (Cloudflare/Google) ile doğru adreslerle değiştirilir. Tarayıcıda "Güvenli DNS" ayarına gerek kalmaz.
 - **Alan Adı Bazlı DNS Düzeltme:** Yalnızca açık profillerin alan adları düzeltilir; diğer DNS trafiğine dokunulmaz ve kaydı tutulmaz.
 - **Gizlilik:** Tarayıcı trafiğinde ziyaret edilen sitelerin adları (SNI) günlüğe yazılmaz.

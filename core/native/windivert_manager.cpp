@@ -17,6 +17,7 @@
 
 #include <cstring>
 #include <cstdio>
+#include <exception>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -378,6 +379,39 @@ std::size_t WinDivertManager::inject_tcp_segments(
     return injected;
 }
 
+OwnerVerdict WinDivertManager::measure_owner(
+    const uint8_t* packet_bytes,
+    uint32_t packet_len) noexcept {
+    try {
+        const ParsedPacket parsed = PacketFilter::parse(packet_bytes, packet_len, true);
+        if (!parsed.valid_five_tuple) {
+            return OwnerVerdict::Unknown;
+        }
+        return judge_socket_owners(
+            query_socket_owner_pids(parsed.flow_key), [this](uint32_t pid) {
+                if (!process_is_running(pid)) {
+                    return PidStatus::Gone;
+                }
+                if (process_tracker_.is_discord_pid(pid)) {
+                    return PidStatus::VerifiedTarget;
+                }
+                // Verification also fails if the process exited in the meantime.
+                return process_is_running(pid) ? PidStatus::NotTarget : PidStatus::Gone;
+            });
+    } catch (const std::exception&) {
+        return OwnerVerdict::Unknown;
+    }
+}
+
+void WinDivertManager::count_modified_packet(OwnerVerdict owner) noexcept {
+    packets_modified_.fetch_add(1, std::memory_order_relaxed);
+    if (owner == OwnerVerdict::NotTarget) {
+        packets_non_discord_modified_.fetch_add(1, std::memory_order_relaxed);
+    } else if (owner == OwnerVerdict::Unknown) {
+        packets_modified_owner_unknown_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void WinDivertManager::handle_verified_discord_packet(
     const FlowKey& flow_key,
     bool outbound,
@@ -410,10 +444,17 @@ void WinDivertManager::handle_verified_discord_packet(
     if (decision.detected_tls_client_hello) {
         tls_client_hellos_detected_.fetch_add(1, std::memory_order_relaxed);
         flow_tracker_.record_discord_tls_hello(flow_key);
+        if (decision.sni_beyond_segment) {
+            tls_client_hellos_sni_missing_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     switch (decision.action) {
         case DpiAction::ReplaceWithSegments: {
+            const OwnerVerdict owner = decision.segments.empty()
+                ? OwnerVerdict::Unknown
+                : measure_owner(decision.segments.front().data(),
+                                static_cast<uint32_t>(decision.segments.front().size()));
             bool fake_sent = false;
             if (!decision.fake_packet.empty()) {
                 // The decoy goes out first so the DPI box classifies the flow on it.
@@ -440,7 +481,7 @@ void WinDivertManager::handle_verified_discord_packet(
                 }
             }
             if (injected != 0) {
-                packets_modified_.fetch_add(1, std::memory_order_relaxed);
+                count_modified_packet(owner);
                 tcp_packets_segmented_.fetch_add(1, std::memory_order_relaxed);
                 tcp_segments_injected_.fetch_add(
                     injected, std::memory_order_relaxed);
@@ -452,7 +493,7 @@ void WinDivertManager::handle_verified_discord_packet(
         }
         case DpiAction::DropPacket: {
             // Used exclusively for verified Discord outbound UDP 443 QUIC fallback.
-            packets_modified_.fetch_add(1, std::memory_order_relaxed);
+            count_modified_packet(measure_owner(packet_bytes, packet_len));
             quic_packets_dropped_discord_.fetch_add(1, std::memory_order_relaxed);
             break;
         }
@@ -609,9 +650,14 @@ EngineStatsSnapshot WinDivertManager::snapshot_stats() const {
     s.packets_invalid_passthrough = packets_invalid_passthrough_.load(std::memory_order_relaxed);
     s.packets_unknown_passthrough = packets_unknown_passthrough_.load(std::memory_order_relaxed);
     s.packets_modified = packets_modified_.load(std::memory_order_relaxed);
-    s.packets_non_discord_modified = 0;
+    s.packets_non_discord_modified =
+        packets_non_discord_modified_.load(std::memory_order_relaxed);
+    s.packets_modified_owner_unknown =
+        packets_modified_owner_unknown_.load(std::memory_order_relaxed);
 
     s.tls_client_hellos_detected = tls_client_hellos_detected_.load(std::memory_order_relaxed);
+    s.tls_client_hellos_sni_missing =
+        tls_client_hellos_sni_missing_.load(std::memory_order_relaxed);
     s.tcp_packets_segmented = tcp_packets_segmented_.load(std::memory_order_relaxed);
     s.tcp_segments_injected = tcp_segments_injected_.load(std::memory_order_relaxed);
     s.quic_packets_dropped_discord =

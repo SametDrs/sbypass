@@ -14,6 +14,7 @@
 
 #include "sdpi/dns_fixer.hpp"
 #include "sdpi/dns_poison.hpp"
+#include "sdpi/dns_resolver_health.hpp"
 #include "sdpi/dns_work_queues.hpp"
 #include "sdpi/engine_log.hpp"
 #include "sdpi/types.hpp"
@@ -50,10 +51,12 @@ constexpr std::size_t kMaxCacheEntries = 1024;
 constexpr std::size_t kMaxDohBody = 65535;
 constexpr int kDohIoTimeoutMs = 1200;
 constexpr auto kQueryTimeout = std::chrono::seconds(5);
+constexpr auto kResolverCooldown = std::chrono::seconds(60);
 constexpr uint16_t kRd = 0x0100;
 constexpr uint16_t kRa = 0x0080;
 
 constexpr std::string_view kResolvers[] = {"1.1.1.1", "1.0.0.1", "8.8.8.8"};
+using ResolverHealth = detail::DnsResolverHealth<std::size(kResolvers)>;
 
 void write_u16(uint8_t* bytes, uint16_t value) noexcept {
     bytes[0] = static_cast<uint8_t>(value >> 8);
@@ -527,7 +530,7 @@ struct DnsFixer::State {
         return active() && SteadyClock::now() < deadline;
     }
 
-    std::optional<AnswerSet> resolve(HINTERNET session, std::string_view name, TimePoint deadline) const {
+    std::optional<AnswerSet> resolve(HINTERNET session, std::string_view name, TimePoint deadline) {
         std::array<uint8_t, kHeaderSize + kMaxNameSize + kQuestionTailSize> query{};
         write_u16(query.data() + 2, kRd);
         write_u16(query.data() + 4, 1);
@@ -538,16 +541,38 @@ struct DnsFixer::State {
         constexpr wchar_t headers[] =
             L"Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n";
 
-        for (const auto resolver : kResolvers) {
-            if (!should_resolve(deadline)) {
+        ResolverHealth::Tried tried;
+        bool responded = false; // A DNS message arrived, even if it was unusable.
+        while (should_resolve(deadline)) {
+            const auto started = SteadyClock::now();
+            const auto index = resolver_health.next(tried, responded, started);
+            if (!index) {
                 break;
             }
+            tried.set(*index);
+            const auto resolver = kResolvers[*index];
+            const auto mark_failed = [&] {
+                resolver_health.failed(*index, SteadyClock::now());
+            };
+            // The deadline includes queueing and earlier resolvers. Blame this one
+            // only if it used up a full I/O timeout by itself.
+            const auto check_deadline = [&] {
+                const auto now = SteadyClock::now();
+                if (now < deadline) {
+                    return;
+                }
+                log.write("doh resolver={} stage=deadline winhttp_error=0", resolver);
+                if (now - started >= std::chrono::milliseconds(kDohIoTimeoutMs)) {
+                    resolver_health.failed(*index, now);
+                }
+            };
             wchar_t ip[16]{};
             std::copy(resolver.begin(), resolver.end(), ip);
             InternetHandle connection(WinHttpConnect(session, ip, INTERNET_DEFAULT_HTTPS_PORT, 0),
                                       WinHttpCloseHandle);
             if (!connection) {
                 log.write("doh resolver={} stage=connect winhttp_error={}", resolver, GetLastError());
+                mark_failed();
                 continue;
             }
             InternetHandle request(WinHttpOpenRequest(connection.get(), L"POST", L"/dns-query", nullptr,
@@ -560,16 +585,16 @@ struct DnsFixer::State {
                 !WinHttpSendRequest(request.get(), headers, static_cast<DWORD>(-1),
                                     query.data(), query_size, query_size, 0)) {
                 log.write("doh resolver={} stage=request winhttp_error={}", resolver, GetLastError());
+                mark_failed();
                 continue;
             }
             if (!should_resolve(deadline)) {
-                if (SteadyClock::now() >= deadline) {
-                    log.write("doh resolver={} stage=deadline winhttp_error=0", resolver);
-                }
+                check_deadline();
                 break;
             }
             if (!WinHttpReceiveResponse(request.get(), nullptr)) {
                 log.write("doh resolver={} stage=receive winhttp_error={}", resolver, GetLastError());
+                mark_failed();
                 continue;
             }
 
@@ -578,12 +603,14 @@ struct DnsFixer::State {
             if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                      WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
                 log.write("doh resolver={} stage=status winhttp_error={}", resolver, GetLastError());
+                mark_failed();
                 continue;
             }
             DWORD header_error = ERROR_SUCCESS;
             if (status != HTTP_STATUS_OK || !has_dns_content_type(request.get(), header_error)) {
                 log.write("doh resolver={} stage=headers http_status={} winhttp_error={}",
                           resolver, status, header_error);
+                mark_failed();
                 continue;
             }
             std::vector<uint8_t> body(kMaxDohBody + 1);
@@ -593,12 +620,16 @@ struct DnsFixer::State {
                 DWORD received = 0;
                 if (!WinHttpReadData(request.get(), body.data() + used, capacity, &received)) {
                     log.write("doh resolver={} stage=read winhttp_error={}", resolver, GetLastError());
+                    mark_failed();
                     break;
                 }
                 if (received == 0) {
                     if (auto answers = parse_doh_response(Bytes(body.data(), used), name)) {
+                        resolver_health.succeeded(*index);
                         return answers;
                     }
+                    // Often specific to this name (e.g. NXDOMAIN), so no cooldown.
+                    responded = true;
                     log.write("doh resolver={} stage=invalid_dns_message winhttp_error=0", resolver);
                     break;
                 }
@@ -606,10 +637,9 @@ struct DnsFixer::State {
             }
             if (used > kMaxDohBody) {
                 log.write("doh resolver={} stage=oversize winhttp_error=0", resolver);
+                mark_failed();
             }
-            if (SteadyClock::now() >= deadline) {
-                log.write("doh resolver={} stage=deadline winhttp_error=0", resolver);
-            }
+            check_deadline();
         }
         return std::nullopt;
     }
@@ -749,6 +779,7 @@ struct DnsFixer::State {
     std::atomic<uint64_t> poison_dropped{0};
     std::atomic<uint64_t> non_target_queries{0};
     Ipv6ScopeCache scopes;
+    ResolverHealth resolver_health{kResolverCooldown};
 
     std::mutex queue_mutex;
     std::condition_variable outbound_ready;

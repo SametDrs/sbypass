@@ -37,6 +37,7 @@ enum class DpiAction : uint8_t {
 struct DpiDecision {
     DpiAction action{DpiAction::PassthroughUnchanged};
     bool detected_tls_client_hello{false};
+    bool sni_beyond_segment{false}; // measurement only; see TlsClientHelloInfo
     TcpSplitMode split_mode{TcpSplitMode::None};
     uint32_t sni_packet_offset{0};
     uint16_t sni_length{0};

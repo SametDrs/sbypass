@@ -335,6 +335,7 @@ DpiDecision DpiEngine::process_discord_outbound_packet(
     }
 
     decision.detected_tls_client_hello = true;
+    decision.sni_beyond_segment = tls_info.sni_beyond_segment;
 
     std::vector<uint32_t> split_offsets;
     const uint32_t sni_mid = tls_info.sni_split_offset();

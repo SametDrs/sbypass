@@ -24,6 +24,7 @@ add_library(sdpi_core STATIC
     native/dpi_engine.cpp
     native/flow_tracker.cpp
     native/socket_monitor.cpp
+    native/socket_owner.cpp
     native/dns_fixer.cpp
     native/dns_poison.cpp
     native/engine_log.cpp

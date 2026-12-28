@@ -335,7 +335,9 @@ std::string serialize_status_json(const IpcStatusPayload& p) {
         << ",\"packets_invalid_passthrough\":" << s.packets_invalid_passthrough
         << ",\"packets_modified\":" << s.packets_modified
         << ",\"packets_non_discord_modified\":" << s.packets_non_discord_modified
+        << ",\"packets_modified_owner_unknown\":" << s.packets_modified_owner_unknown
         << ",\"tls_client_hellos_detected\":" << s.tls_client_hellos_detected
+        << ",\"tls_client_hellos_sni_missing\":" << s.tls_client_hellos_sni_missing
         << ",\"tcp_packets_segmented\":" << s.tcp_packets_segmented
         << ",\"tcp_segments_injected\":" << s.tcp_segments_injected
         << ",\"quic_packets_dropped_discord\":" << s.quic_packets_dropped_discord

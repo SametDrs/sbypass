@@ -104,6 +104,7 @@ TlsClientHelloInfo TlsParser::parse_client_hello(
 
     // Extensions block (optional in TLS 1.2, mandatory in TLS 1.3)
     if (cursor + 2 > avail_end) {
+        info.sni_beyond_segment = cursor + 2 <= full_hs_end;
         return info;
     }
     const uint16_t extensions_total_len = read_u16_be(payload + cursor);
@@ -115,6 +116,7 @@ TlsClientHelloInfo TlsParser::parse_client_hello(
         return info;
     }
     const uint32_t ext_avail_end = std::min(avail_end, logical_ext_end);
+    bool server_name_seen = false;
 
     while (cursor + 4 <= ext_avail_end) {
         const uint32_t ext_start = cursor;
@@ -124,8 +126,11 @@ TlsClientHelloInfo TlsParser::parse_client_hello(
 
         if (cursor + ext_len > ext_avail_end) {
             // Extension straddles the TCP segment boundary; stop scanning cleanly.
-            break;
+            info.sni_beyond_segment =
+                !server_name_seen && cursor + ext_len <= logical_ext_end;
+            return info;
         }
+        server_name_seen = server_name_seen || ext_type == 0x0000;
 
         if (ext_type == 0x0000 && ext_len >= 5) { // server_name (RFC 6066)
             const uint32_t sni_end = cursor + ext_len;
@@ -155,6 +160,8 @@ TlsClientHelloInfo TlsParser::parse_client_hello(
         cursor += ext_len;
     }
 
+    // The segment ended between extensions or inside an extension header.
+    info.sni_beyond_segment = !server_name_seen && cursor + 4 <= logical_ext_end;
     return info;
 }
 

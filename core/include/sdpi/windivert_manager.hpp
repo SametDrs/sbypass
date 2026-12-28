@@ -6,6 +6,7 @@
 #include "sdpi/flow_tracker.hpp"
 #include "sdpi/process_tracker.hpp"
 #include "sdpi/socket_monitor.hpp"
+#include "sdpi/socket_owner.hpp"
 #include "sdpi/types.hpp"
 
 #include <atomic>
@@ -101,6 +102,13 @@ private:
         const std::vector<std::vector<uint8_t>>& segments,
         const void* base_windivert_addr) noexcept;
 
+    // Asks Windows who owns the flow of an outbound packet, read from the packet's
+    // own bytes. Call before changing the flow, while its socket still exists.
+    [[nodiscard]] OwnerVerdict measure_owner(
+        const uint8_t* packet_bytes,
+        uint32_t packet_len) noexcept;
+    void count_modified_packet(OwnerVerdict owner) noexcept;
+
     EngineConfig config_;
     EngineLog log_;
     ProcessTracker process_tracker_;
@@ -120,8 +128,11 @@ private:
     std::atomic<uint64_t> packets_invalid_passthrough_{0};
     std::atomic<uint64_t> packets_unknown_passthrough_{0};
     std::atomic<uint64_t> packets_modified_{0};
+    std::atomic<uint64_t> packets_non_discord_modified_{0};
+    std::atomic<uint64_t> packets_modified_owner_unknown_{0};
 
     std::atomic<uint64_t> tls_client_hellos_detected_{0};
+    std::atomic<uint64_t> tls_client_hellos_sni_missing_{0};
     std::atomic<uint64_t> tcp_packets_segmented_{0};
     std::atomic<uint64_t> tcp_segments_injected_{0};
     std::atomic<uint64_t> quic_packets_dropped_discord_{0};
