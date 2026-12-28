@@ -24,6 +24,16 @@ use tokio::sync::{Mutex, MutexGuard};
 
 type Action = Result<(),String>;
 
+/// Start of the warning about saved settings that the engine did not confirm.
+const NOT_APPLIED: &str = "Ayarlar kaydedildi. Motor ayarları uygulayamadı";
+
+/// Removes the `NOT_APPLIED` warning and no other. True when it was there.
+fn clear_not_applied(warning: &mut String) -> bool {
+    let found = warning.starts_with(NOT_APPLIED);
+    if found { warning.clear(); }
+    found
+}
+
 #[derive(Clone,Copy,PartialEq,Eq,Serialize)]
 #[serde(rename_all="lowercase")]
 pub enum Phase { Stopped, Starting, Running, Stopping, Error }
@@ -165,6 +175,12 @@ impl Runtime {
         self.error = error;
         self.transition(app,Phase::Error);
         notify.then_some(toast)
+    }
+
+    /// The engine confirmed `effective`.
+    fn settled(&mut self, app: &AppHandle) {
+        self.unsettled = false;
+        if clear_not_applied(&mut self.warning) { self.publish(app); }
     }
 
     /// Persisted settings plus the runtime-only fallback strategy.
@@ -380,11 +396,11 @@ async fn save_op(app: &AppHandle, next: Value) -> Action {
     } else if let Some(pipe) = pipe {
         if let Err(e) = engine::configure(&pipe,&effective).await {
             let mut rt = state.runtime.lock().await;
-            rt.warning = format!("Ayarlar kaydedildi. Motor ayarları uygulayamadı: {e}");
+            rt.warning = format!("{NOT_APPLIED}: {e}");
             rt.publish(app);
             return Err(rt.warning.clone());
         }
-        state.runtime.lock().await.unsettled = false;
+        state.runtime.lock().await.settled(app);
     }
     Ok(())
 }
@@ -689,6 +705,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confirmed_configuration_ends_only_its_own_warning() {
+        let mut warning = format!("{NOT_APPLIED}: Motor yanıtı zaman aşımına uğradı.");
+        assert!(clear_not_applied(&mut warning));
+        assert!(warning.is_empty());
+        for other in ["","Discord durumu okunamadı: x"] {
+            let mut warning = other.to_owned();
+            assert!(!clear_not_applied(&mut warning));
+            assert_eq!(warning,other);
+        }
+    }
 
     #[test]
     fn power_control_cancels_an_announced_restart() {

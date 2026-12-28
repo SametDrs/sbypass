@@ -141,7 +141,7 @@ const MOST_DELAYS: u32 = 8;
 pub struct Monitor {
     next: Option<Instant>,
     blocked: u8,
-    /// The rounds of the current run of blocked checks, combined.
+    /// The last round as it was. Combining more than two would keep successes from long ago, for example from before a `hold`.
     seen: Round,
     /// Switches that solved a block since the engine started or the user chose a strategy.
     switches: u32,
@@ -154,11 +154,10 @@ impl Monitor {
 
     /// Records a check. When the other strategies must be tried now, returns what the current one opens and leaves blocked.
     pub fn check(&mut self, round: Round, now: Instant) -> Option<Round> {
-        // What worked in an earlier blocked check still counts, or a search could trade it away.
-        let round = if self.blocked > 0 && verdict(&round) == Verdict::Blocked { either(&self.seen,&round) } else { round };
-        let search = self.observe(verdict(&round),now);
-        self.seen = round.clone();
-        search.then_some(round)
+        // What worked in the blocked check before this one still counts, or a search could trade it away.
+        let combined = if self.blocked > 0 && verdict(&round) == Verdict::Blocked { either(&self.seen,&round) } else { round.clone() };
+        self.seen = round;
+        self.observe(verdict(&combined),now).then_some(combined)
     }
 
     /// Records the verdict of a check and schedules the next one. True when the other strategies must be tried now.
@@ -310,6 +309,18 @@ mod tests {
         assert_eq!(monitor.check(round(Tls,Tls),now),Some(round(Tls,Tls)),"and so does the memory");
         assert_eq!(monitor.check(round(Ok,Offline),now),None);
         assert!(!monitor.due(now + CONFIRM),"offline is not hidden by an earlier success");
+    }
+
+    #[test]
+    fn a_success_from_before_a_long_hold_is_forgotten() {
+        use Outcome::*;
+        let (mut monitor, now) = (Monitor::default(),Instant::now());
+        monitor.tried(true,now);
+        monitor.tried(true,now);
+        for blocked in [round(Ok,Tls),round(Tls,Tls),round(Tls,Tls)] { assert_eq!(monitor.check(blocked,now),None); }
+        let first = monitor.check(round(Tls,Tls),now + BACK_OFF).unwrap();
+        assert_eq!(first,round(Tls,Tls));
+        assert!(Search::new(A,A,first).promising(&round(Tls,Ok)));
     }
 
     #[test]

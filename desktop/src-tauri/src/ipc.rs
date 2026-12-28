@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::{io, os::windows::io::AsRawHandle, time::Duration};
+use std::{io, os::windows::io::AsRawHandle, time::{Duration, Instant}};
 use tokio::{net::windows::named_pipe::{ClientOptions, NamedPipeClient}, sync::Mutex, time::timeout};
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
@@ -28,15 +28,27 @@ impl Pipe {
         Ok(client)
     }
 
-    pub async fn request(&self, payload: Value) -> Result<Value,String> { self.send(&payload,2).await }
-
-    /// A single attempt that takes at most a second, including the wait for another request.
-    /// After a timeout it is unknown whether the engine acted on the request.
-    pub async fn request_once(&self, payload: Value) -> Result<Value,String> {
-        timeout(Duration::from_secs(1),self.send(&payload,1)).await.unwrap_or_else(|_| Err(TIMED_OUT.into()))
+    /// Tries to open the pipe until `deadline`, at least once. The engine serves one connection at a time and needs a
+    /// moment after a dropped one.
+    async fn open_until(&self, deadline: Instant) -> io::Result<NamedPipeClient> {
+        loop {
+            match self.open() {
+                Err(_) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(20)).await,
+                result => return result,
+            }
+        }
     }
 
-    async fn send(&self, payload: &Value, attempts: u32) -> Result<Value,String> {
+    pub async fn request(&self, payload: Value) -> Result<Value,String> { self.send(&payload,2,Instant::now()).await }
+
+    /// Sends the request at most once and takes at most a second, including the wait for another request and for a
+    /// connection. After a timeout it is unknown whether the engine acted on the request.
+    pub async fn request_once(&self, payload: Value) -> Result<Value,String> {
+        let open_until = Instant::now() + Duration::from_millis(900);
+        timeout(Duration::from_secs(1),self.send(&payload,1,open_until)).await.unwrap_or_else(|_| Err(TIMED_OUT.into()))
+    }
+
+    async fn send(&self, payload: &Value, attempts: u32, open_until: Instant) -> Result<Value,String> {
         let mut bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         if bytes.len() > 8192 { return Err("Motor isteği çok büyük.".into()); }
@@ -45,9 +57,12 @@ impl Pipe {
         for attempt in 0..attempts {
             if attempt != 0 { tokio::time::sleep(Duration::from_millis(60)).await; }
             // Taking ownership ensures cancellation cannot leave a partial reply in the cache.
-            let client = match slot.take().map_or_else(|| self.open(), Ok) {
-                Ok(client) => client,
-                Err(e) => { error = e.to_string(); continue; }
+            let client = match slot.take() {
+                Some(client) => client,
+                None => match self.open_until(open_until).await {
+                    Ok(client) => client,
+                    Err(e) => { error = e.to_string(); continue; }
+                },
             };
             match timeout(Duration::from_secs(2), exchange(&client,&bytes)).await {
                 Ok(Ok(reply)) => {
@@ -99,13 +114,59 @@ async fn exchange(pipe: &NamedPipeClient, mut request: &[u8]) -> io::Result<Valu
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::Instant;
-    use tokio::net::windows::named_pipe::ServerOptions;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    /// A client and its server, which has a single instance like the engine.
+    fn pair(name: &str) -> (Pipe,NamedPipeServer) {
+        let pid = std::process::id();
+        let pipe = Pipe { path: format!(r"\\.\pipe\sbypass.Test.{name}.{pid}"), pid, connection: Mutex::new(None) };
+        let server = ServerOptions::new().first_pipe_instance(true).max_instances(1).create(&pipe.path).unwrap();
+        (pipe,server)
+    }
+
+    /// Waits for a request and leaves the connection open.
+    async fn receive(server: &NamedPipeServer) {
+        server.connect().await.unwrap();
+        loop {
+            server.readable().await.unwrap();
+            match server.try_read(&mut [0;4096]) {
+                Ok(n) => { assert!(n > 0); return; }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_request_waits_until_the_engine_dropped_the_last_connection() {
+        let (pipe, server) = pair("busy");
+        let last = pipe.open().unwrap();
+        assert!(pipe.open().is_err(),"busy");
+        let (reply, ()) = tokio::join!(pipe.request_once(json!({"cmd":"cancel_probe","probe_id":1})),async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(last);
+            server.disconnect().unwrap();
+            receive(&server).await;
+            let reply = b"{\"ok\":true,\"cmd\":\"cancel_probe\"}\n";
+            assert_eq!(server.try_write(reply).unwrap(),reply.len());
+        });
+        assert_eq!(reply.unwrap()["ok"],true);
+    }
+
+    #[tokio::test]
+    async fn a_single_request_is_never_sent_again() {
+        let (pipe, server) = pair("once");
+        let (reply, ()) = tokio::join!(pipe.request_once(json!({"cmd":"cancel_probe","probe_id":1})),async {
+            receive(&server).await;
+            server.disconnect().unwrap();
+            assert!(timeout(Duration::from_millis(300),receive(&server)).await.is_err());
+        });
+        assert!(reply.is_err());
+    }
 
     #[tokio::test]
     async fn a_single_request_never_waits_long_for_a_silent_engine() {
-        let pipe = Pipe { path: format!(r"\\.\pipe\sbypass.Test.{}",std::process::id()), pid: std::process::id(), connection: Mutex::new(None) };
-        let _silent = ServerOptions::new().first_pipe_instance(true).create(&pipe.path).unwrap();
+        let (pipe, _silent) = pair("silent");
         let started = Instant::now();
         // The second request also has to wait for the first one.
         let (status, probe) = tokio::join!(pipe.request(json!({"cmd":"get_status"})),async {

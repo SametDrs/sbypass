@@ -112,7 +112,7 @@ impl Job {
 
     /// Makes a strategy found by `search` the runtime strategy and applies it to all traffic. If the engine does not
     /// confirm, `watch` applies it again. False when this engine is gone.
-    async fn adopt(&self, state: &Shared, strategy: Strategy) -> bool {
+    async fn adopt(&self, app: &AppHandle, state: &Shared, strategy: Strategy) -> bool {
         let effective = {
             let mut rt = state.runtime.lock().await;
             if rt.generation != self.generation { return false; }
@@ -124,7 +124,7 @@ impl Job {
         let mut guard = state.runtime.lock().await;
         let rt = &mut *guard;
         if rt.generation != self.generation { return false; }
-        rt.unsettled = applied.is_err();
+        if applied.is_ok() { rt.settled(app); }
         if let Err(e) = applied { rt.files.log("WARNING",&format!("Bağlantı stratejisi uygulanamadı, yeniden denenecek: {e}"),&rt.prefs); }
         true
     }
@@ -205,7 +205,7 @@ pub async fn run(app: &AppHandle) -> Result<Value,String> {
         if let Some(blocked) = blocked {
             let tried = job.search(state,blocked,stop).await;
             let own = matches!(&tried,Tried::Found(strategy,_) if *strategy == job.configured);
-            if own && !job.adopt(state,job.configured).await { return Err(stopped()); }
+            if own && !job.adopt(app,state,job.configured).await { return Err(stopped()); }
             {
                 let mut rt = state.runtime.lock().await;
                 if rt.generation == job.generation {
@@ -270,14 +270,14 @@ async fn tick(app: &AppHandle, state: &Shared) {
     // Skipped, and tried again on the next tick, while an operation is running.
     let Ok(_ops) = state.ops.try_lock() else { return; };
     if state.quitting.load(Ordering::Acquire) { return; }
-    if unsettled { reapply(state).await; return; }
+    if unsettled { reapply(app,state).await; return; }
     if preempted(state) { return; }
     check(app,state).await;
 }
 
 /// Applies the settings and the runtime strategy again after an earlier attempt was not confirmed.
 /// Caller must hold `Shared::ops`.
-async fn reapply(state: &Shared) {
+async fn reapply(app: &AppHandle, state: &Shared) {
     let (pipe, generation, wanted) = {
         let rt = state.runtime.lock().await;
         if !running(&rt) || !rt.unsettled { return; }
@@ -286,7 +286,7 @@ async fn reapply(state: &Shared) {
     };
     let applied = pipe.request_once(engine::config_request(&wanted)).await.is_ok();
     let mut rt = state.runtime.lock().await;
-    if rt.generation == generation && applied { rt.unsettled = false; }
+    if rt.generation == generation && applied { rt.settled(app); }
 }
 
 /// One background check, and the search for another strategy when a block is confirmed. Caller must hold `Shared::ops`.
@@ -316,7 +316,7 @@ async fn check(app: &AppHandle, state: &Shared) {
         first
     };
     let tried = job.search(state,first.clone(),stop).await;
-    if let Tried::Found(strategy,_) = &tried && !job.adopt(state,*strategy).await { return; }
+    if let Tried::Found(strategy,_) = &tried && !job.adopt(app,state,*strategy).await { return; }
     let mut guard = state.runtime.lock().await;
     let rt = &mut *guard;
     if rt.generation != job.generation { return; }
