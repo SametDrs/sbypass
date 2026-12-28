@@ -70,6 +70,14 @@ pub fn read(raw: &Value) -> (Vec<Value>,usize) {
     (apps,dropped)
 }
 
+/// Whether every entry of `next` has the path and the proof of a stored one or of a file inspected in this session.
+/// Both come from the engine, so the window cannot approve anything else.
+pub fn approved(next: &Value, stored: &Value, inspected: &[Value]) -> bool {
+    let list = |settings: &Value| settings["custom_apps"].as_array().cloned().unwrap_or_default();
+    let known = list(stored);
+    list(next).iter().all(|app| known.iter().chain(inspected).any(|other| ["path","signer","sha256"].iter().all(|key| app[key] == other[key])))
+}
+
 /// The entries that the engine gets with these normalized settings.
 pub fn active(settings: &Value) -> impl Iterator<Item=&Value> {
     let on = settings["profiles"]["custom"] == true;
@@ -247,6 +255,31 @@ mod tests {
         settings["profiles"]["custom"] = json!(false);
         assert!(engine_args(&settings).is_empty());
         assert!(engine_args(&json!({"profiles":{"custom":true}})).is_empty());
+    }
+
+    #[test]
+    fn only_inspected_or_stored_files_can_be_saved() {
+        let list = |apps: &[&Value]| json!({"custom_apps":apps});
+        let (old, new) = (signed(r"C:\a.exe"),signed(r"C:\b.exe"));
+        let stored = list(&[&old]);
+        assert!(approved(&stored,&stored,&[]));
+        assert!(approved(&list(&[]),&stored,&[]));
+        assert!(!approved(&list(&[&old,&new]),&stored,&[]));
+        assert!(approved(&list(&[&old,&new]),&stored,std::slice::from_ref(&new)));
+        let mut off = old.clone();
+        off["enabled"] = json!(false);
+        assert!(approved(&list(&[&off]),&stored,&[]));
+        for (key,value) in [("path",json!(r"C:\c.exe")),("signer",json!("B")),("sha256",json!(HASH))] {
+            let mut other = new.clone();
+            other[key] = value;
+            assert!(!approved(&list(&[&other]),&stored,std::slice::from_ref(&new)),"{key}");
+        }
+        // The proof of one file does not count for another.
+        let mut mixed = old.clone();
+        mixed["signer"] = Value::Null;
+        mixed["sha256"] = json!(HASH);
+        let hashed = json!({"path":r"C:\b.exe","signer":null,"sha256":HASH,"enabled":true});
+        assert!(!approved(&list(&[&mixed]),&stored,&[hashed]));
     }
 
     #[test]

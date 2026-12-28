@@ -84,6 +84,8 @@ struct Shared {
     last_test: std::sync::Mutex<Value>,
     /// The user is choosing an application, or the engine is reading its file.
     inspecting: AtomicBool,
+    /// Applications whose file the engine has read in this session. Only these can be approved.
+    inspected: std::sync::Mutex<Vec<Value>>,
     /// An error report is being written.
     reporting: AtomicBool,
     last_report: std::sync::Mutex<Option<PathBuf>>,
@@ -209,7 +211,10 @@ impl Runtime {
 struct Flag<'a>(&'a AtomicBool);
 impl<'a> Flag<'a> {
     /// `None` when the flag is taken.
-    fn take(flag: &'a AtomicBool) -> Option<Self> { (!flag.swap(true,Ordering::AcqRel)).then_some(Self(flag)) }
+    fn take(flag: &'a AtomicBool) -> Option<Self> {
+        // A guard must not exist before the flag is ours: dropping it would release the flag of its holder.
+        if flag.swap(true,Ordering::AcqRel) { None } else { Some(Self(flag)) }
+    }
 }
 impl Drop for Flag<'_> { fn drop(&mut self) { self.0.store(false,Ordering::Release); } }
 
@@ -588,13 +593,20 @@ async fn check_update(app: AppHandle) -> Result<bool,String> { update::check(&ap
 #[tauri::command]
 async fn install_update(app: AppHandle) { update::install(&app).await }
 
+/// Stores the fields in which `settings` differs from `base`, the settings that the window started from.
 #[tauri::command]
-async fn save_settings(app: AppHandle, settings: Value) -> Action {
+async fn save_settings(app: AppHandle, base: Value, settings: Value) -> Action {
     let state = app.state::<Shared>();
     let _ops = claim(state.inner()).await;
     if state.quitting.load(Ordering::Acquire) { return Err("Uygulama kapanıyor.".into()); }
     if apps::read(&settings["custom_apps"]).1 != 0 { return Err("Kendi uygulamalarınızın listesi geçersiz olduğu için ayarlar kaydedilmedi.".into()); }
-    save_op(&app,settings::normalize(&settings)).await
+    let stored = state.runtime.lock().await.prefs.clone();
+    let next = settings::merge(&stored,&settings::normalize(&base),&settings::normalize(&settings))
+        .ok_or("Bu ayarlardan biri bu arada başka bir yerden değişti. Ayarları kapatıp yeniden açın.")?;
+    if !apps::approved(&next,&stored,&state.inspected.lock().unwrap_or_else(|e|e.into_inner())) {
+        return Err("Listedeki bir uygulama denetlenmediği için ayarlar kaydedilmedi. Uygulamayı kaldırıp yeniden ekleyin.".into());
+    }
+    save_op(&app,next).await
 }
 
 /// Switches one profile from the tray, like a change in the settings.
@@ -614,8 +626,14 @@ async fn set_profile(app: &AppHandle, profile: &str, on: bool) -> Action {
 /// Reads the file at `path` for an approval by the user. Changes no settings.
 async fn inspect(app: &AppHandle, path: String) -> Result<Value,String> {
     let dir = engine::directory(&app.state::<Shared>().runtime.lock().await.resources);
-    let app = app.clone();
-    blocking(move || apps::inspect(&dir,&path,&app.state::<Shared>().quitting)).await
+    let handle = app.clone();
+    let result = blocking(move || apps::inspect(&dir,&path,&handle.state::<Shared>().quitting)).await?;
+    if result["app"].is_object() {
+        let state = app.state::<Shared>();
+        let mut inspected = state.inspected.lock().unwrap_or_else(|e|e.into_inner());
+        if !inspected.contains(&result["app"]) { inspected.push(result["app"].clone()); }
+    }
+    Ok(result)
 }
 const INSPECTING: &str = "Başka bir uygulama denetleniyor.";
 
@@ -641,7 +659,12 @@ async fn inspect_app(app: AppHandle, path: String) -> Result<Value,String> {
     inspect(&app,path).await
 }
 #[tauri::command]
-async fn reset_settings(app: AppHandle) -> Action { save_settings(app,settings::defaults()).await }
+async fn reset_settings(app: AppHandle) -> Action {
+    let state = app.state::<Shared>();
+    let _ops = claim(state.inner()).await;
+    if state.quitting.load(Ordering::Acquire) { return Err("Uygulama kapanıyor.".into()); }
+    save_op(&app,settings::defaults()).await
+}
 
 /// Tests the connection of the enabled profiles. Changes no settings.
 #[tauri::command]
@@ -715,7 +738,17 @@ fn begin_quit(app: &AppHandle) {
 #[tauri::command]
 fn quit_app(app: AppHandle) { begin_quit(&app); }
 
+/// WebView2 lets variables such as `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` open a debugging port or replace the browser.
+/// Programs without administrator rights can set them for the user, so they must not reach this elevated process.
+fn webview_variable(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_")
+}
+
 pub fn run() {
+    for (name, _) in std::env::vars_os().filter(|(name,_)| webview_variable(name)) {
+        // SAFETY: nothing has started another thread yet.
+        unsafe { std::env::remove_var(name); }
+    }
     let application = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app,_,_|tray::show(app)))
         .plugin(tauri_plugin_opener::init())
@@ -737,7 +770,7 @@ pub fn run() {
                 monitor:fallback::Monitor::default(),strategy:None,unsettled:false,names_missing:false,restart:Restart::default(),updates };
             app.manage(Shared {latest:RwLock::new(runtime.snapshot()),runtime:Mutex::new(runtime),ops:Mutex::new(()),
                 wanted:0.into(),testing:false.into(),test_cancelled:false.into(),
-                last_test:Default::default(),inspecting:false.into(),reporting:false.into(),last_report:Default::default(),
+                last_test:Default::default(),inspecting:false.into(),inspected:Default::default(),reporting:false.into(),last_report:Default::default(),
                 loaded:false.into(),hide_notified:false.into(),quitting:false.into(),finished:false.into()});
             tray::install(app.handle(),&initial)?;
             let app = app.handle().clone();
@@ -794,6 +827,23 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_flag_stays_with_its_holder() {
+        let flag = AtomicBool::new(false);
+        let first = Flag::take(&flag);
+        assert!(first.is_some());
+        assert!(Flag::take(&flag).is_none());
+        assert!(Flag::take(&flag).is_none(),"the refused attempt released the flag");
+        drop(first);
+        assert!(Flag::take(&flag).is_some());
+    }
+
+    #[test]
+    fn variables_of_webview2_are_recognized() {
+        for name in ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS","webview2_browser_executable_folder","WEBVIEW2_USER_DATA_FOLDER"] { assert!(webview_variable(name.as_ref())); }
+        for name in ["PATH","MY_WEBVIEW2_X","WEBVIEW"] { assert!(!webview_variable(name.as_ref())); }
+    }
 
     #[test]
     fn a_confirmed_configuration_ends_only_its_own_warning() {

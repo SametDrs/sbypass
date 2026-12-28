@@ -83,6 +83,26 @@ pub fn normalize(raw: &Value) -> Value {
     out
 }
 
+/// `stored` with the fields that differ between `base` and `wanted`. `None` when one of them has got a third value since `base`.
+/// All three must be normalized.
+pub fn merge(stored: &Value, base: &Value, wanted: &Value) -> Option<Value> {
+    if let Some(fields) = stored.as_object() {
+        return fields.iter().map(|(key,field)| Some((key.clone(),merge(field,&base[key],&wanted[key])?))).collect::<Option<_>>().map(Value::Object);
+    }
+    if wanted == base { Some(stored.clone()) }
+    else if stored == base || stored == wanted { Some(wanted.clone()) }
+    else { None }
+}
+
+/// Settings from the folder of the user. Programs without administrator rights can write them, so they must neither
+/// approve an application nor turn on what has to be chosen in the window.
+fn imported(raw: &Value) -> Value {
+    let mut settings = normalize(raw);
+    settings["custom_apps"] = json!([]);
+    settings["engine"]["dns_learning"] = json!(false);
+    settings
+}
+
 /// The profiles with a fixed set of applications.
 pub fn enabled_profiles(settings: &Value) -> Vec<&'static str> {
     ["discord", "roblox", "browsers"].into_iter()
@@ -156,6 +176,39 @@ mod tests {
         let mut migrated = normalize(&old);
         assert_eq!(migrated["general"].as_object_mut().unwrap().remove("auto_update_check"), Some(json!(true)));
         assert_eq!(migrated, old);
+    }
+
+    #[test]
+    fn changes_from_several_places_are_kept() {
+        let with = |changes: &[(&str,&str,Value)]| {
+            let mut settings = defaults();
+            for (group,key,value) in changes { settings[*group][*key] = value.clone(); }
+            settings
+        };
+        let base = defaults();
+        // The tray switched Roblox off while the window changed other fields.
+        let stored = with(&[("profiles","roblox",json!(false))]);
+        let wanted = with(&[("profiles","browsers",json!(false)),("tcp_strategy","split_mode",json!("sni_middle"))]);
+        assert_eq!(merge(&stored,&base,&wanted),Some(with(&[("profiles","roblox",json!(false)),("profiles","browsers",json!(false)),
+            ("tcp_strategy","split_mode",json!("sni_middle"))])));
+        assert_eq!(merge(&stored,&base,&base),Some(stored.clone()));
+        assert_eq!(merge(&stored,&base,&stored),Some(stored.clone()));
+        // Two different new values: neither may win silently.
+        let first = with(&[("tcp_strategy","split_mode",json!("first_byte"))]);
+        assert_eq!(merge(&first,&base,&wanted),None);
+        // The list of applications is one field.
+        let list = |path: &str| { let mut settings = defaults(); settings["custom_apps"] = json!([{"path":path,"signer":"A","sha256":null,"enabled":true}]); settings };
+        assert_eq!(merge(&base,&base,&list(r"C:\a.exe")),Some(list(r"C:\a.exe")));
+        assert_eq!(merge(&list(r"C:\a.exe"),&list(r"C:\a.exe"),&base),Some(base.clone()));
+        assert_eq!(merge(&list(r"C:\a.exe"),&base,&list(r"C:\b.exe")),None);
+    }
+
+    #[test]
+    fn an_import_approves_nothing() {
+        let settings = imported(&json!({"engine":{"dns_learning":true,"ipv6":false},"profiles":{"roblox":false},
+            "custom_apps":[{"path":r"C:\a.exe","signer":"A","sha256":null,"enabled":true}]}));
+        assert_eq!((&settings["engine"]["dns_learning"],&settings["custom_apps"]),(&json!(false),&json!([])));
+        assert_eq!((&settings["engine"]["ipv6"],&settings["profiles"]["roblox"]),(&json!(false),&json!(false)));
     }
 
     #[test]
@@ -312,12 +365,7 @@ impl Files {
         let old_dir = known_folder(&FOLDERID_RoamingAppData).ok()?.join("sbypass");
         plain(&old_dir).ok()?;
         let raw: Value = serde_json::from_slice(&read_limited(&old_dir.join("settings.json")).ok()?).ok()?;
-        // That file can be written without administrator rights, so nothing in it was approved by the user.
-        raw.is_object().then(|| {
-            let mut settings = normalize(&raw);
-            settings["custom_apps"] = json!([]);
-            settings
-        })
+        raw.is_object().then(|| imported(&raw))
     }
 
     pub fn load(&self) -> (Value, String) {

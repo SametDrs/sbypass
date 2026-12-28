@@ -195,7 +195,9 @@ function controls() {
   disable("launch", pending || !latest || (latest.stats?.active_discord_processes ?? 0) > 0);
   disable("test-run", testing || !latest);
   disable("test-apply", pending || installing);
-  for (const id of ["repair", "settings-open", "reset", "logs"]) disable(id, pending || !latest);
+  for (const id of ["repair", "settings-open", "logs"]) disable(id, pending || !latest);
+  // Both close the settings, and an approval on its way would be lost.
+  disable("reset", pending || !latest || choosing);
   disable("report", reporting || !latest);
   setText("report-label", reporting ? "Rapor hazırlanıyor…" : "Hata raporu oluştur");
   disable("update-install", stage !== "idle");
@@ -205,7 +207,7 @@ function controls() {
   disable("app-add", choosing || pending || apps.length >= maxApps);
   setText("app-add-label", choosing ? "Uygulama denetleniyor…" : apps.length >= maxApps ? `En fazla ${maxApps} uygulama eklenebilir` : "Uygulama ekle");
   for (const node of element("app-list").querySelectorAll<HTMLButtonElement>(".app-renew")) node.disabled = choosing || pending;
-  disable("save", pending || installing || !latest || noTarget);
+  disable("save", pending || installing || !latest || noTarget || choosing);
   element("profile-hint").hidden = !noTarget;
 }
 function renderUpdate({stage, version, percent, error}: Snapshot["update"]) {
@@ -504,14 +506,27 @@ function formTargets() {
   const checked = (profile: Profile) => element<HTMLInputElement>(`pref-${profile}`).checked;
   return {profiles: {discord: checked("discord"), roblox: checked("roblox"), browsers: checked("browsers"), custom: checked("custom")}, custom_apps: apps} as Preferences;
 }
-/** Takes over profiles that were switched in the tray while the form is open, unless the user changed them here as well. */
+const sameApps = (a: App[], b: App[]) => JSON.stringify(a) === JSON.stringify(b);
+/**
+ * Takes over what was stored while the form is open: changes from the tray, and a save that failed only after storing.
+ * A field that the user changed to something else keeps its old base, so that the backend refuses to overwrite it.
+ */
 function rebase() {
   if (!latest || !formBase) return;
-  for (const [profile] of profileNames) {
-    const input = element<HTMLInputElement>(`pref-${profile}`);
-    if (input.checked === formBase.profiles[profile]) input.checked = latest.settings.profiles[profile];
-    formBase.profiles[profile] = latest.settings.profiles[profile];
+  for (const {group, key, read, show} of fields) {
+    const base = formBase[group] as Record<string, unknown>;
+    const stored = (latest.settings[group] as Record<string, unknown>)[key];
+    if (base[key] === stored) continue;
+    if (read() === base[key]) show(stored);
+    if (read() === stored) base[key] = stored;
   }
+  const stored = latest.settings.custom_apps;
+  if (sameApps(formBase.custom_apps, stored)) return;
+  if (sameApps(apps, formBase.custom_apps)) {
+    apps = structuredClone(stored);
+    renderApps();
+  }
+  if (sameApps(apps, stored)) formBase.custom_apps = structuredClone(stored);
 }
 const savedApp = (app: App) => latest?.settings.custom_apps.find(saved => sameFile(saved, app));
 const engineState = (app: App) => latest?.engine_state === "running" && savedApp(app) ? latest.custom_apps?.find(item => item.path === app.path) : undefined;
@@ -664,21 +679,32 @@ async function inspect(changed?: App) {
 const splits = Array.from(document.querySelectorAll<HTMLInputElement>('input[name="split"]'));
 const fakes = Array.from(document.querySelectorAll<HTMLInputElement>('input[name="fake"]'));
 const stopPolicy = element<HTMLSelectElement>("stop-policy");
+/** The fields of the settings form, except the applications. */
+const fields: {group: "profiles" | "general" | "engine" | "tcp_strategy" | "quic_strategy"; key: string; read: () => unknown; show: (value: unknown) => void}[] = [
+  ...rows.map(([, group, key]) => {
+    const input = element<HTMLInputElement>(`pref-${key}`);
+    const [on, off] = group === "quic_strategy" ? ["drop_discord_quic_443", "observe"] : [true, false];
+    return {group, key, read: () => input.checked ? on : off, show: (value: unknown) => { input.checked = value === on; }};
+  }),
+  {group: "tcp_strategy", key: "split_mode", ...choice(splits)},
+  {group: "engine", key: "fake_mode", ...choice(fakes)},
+  {group: "general", key: "on_stop_discord_action", read: () => stopPolicy.value, show: value => { stopPolicy.value = String(value); }},
+];
+function choice(inputs: HTMLInputElement[]) {
+  return {
+    read: () => inputs.find(input => input.checked)?.value,
+    show: (value: unknown) => { for (const input of inputs) input.checked = input.value === value; },
+  };
+}
 function openSettings() {
   if (!latest) return;
   formBase = structuredClone(latest.settings);
   warned = false;
-  for (const [, group, key] of rows) {
-    const raw = (formBase[group] as Record<string, unknown>)[key];
-    element<HTMLInputElement>(`pref-${key}`).checked = group === "quic_strategy" ? raw === "drop_discord_quic_443" : raw === true;
-  }
+  for (const {group, key, show} of fields) show((formBase[group] as Record<string, unknown>)[key]);
   apps = structuredClone(formBase.custom_apps);
   renderApps();
   appMessage("");
   element("report-result").hidden = true;
-  splits.forEach(input => { input.checked = input.value === formBase?.tcp_strategy.split_mode; });
-  fakes.forEach(input => { input.checked = input.value === formBase?.engine.fake_mode; });
-  stopPolicy.value = String(formBase.general.on_stop_discord_action);
   controls();
   element("settings-panel").inert = false;
   element("dashboard").inert = true;
@@ -695,27 +721,16 @@ function closeSettings() {
   element("settings-open").focus();
 }
 function collect(): Preferences {
-  if (!latest || !formBase) throw new Error("Ayarlar henüz yüklenmedi.");
-  const next = structuredClone(latest.settings);
-  for (const [, group, key] of rows) {
-    const checked = element<HTMLInputElement>(`pref-${key}`).checked;
-    const value = group === "quic_strategy" ? (checked ? "drop_discord_quic_443" : "observe") : checked;
-    if (value !== (formBase[group] as Record<string, unknown>)[key]) {
-      (next[group] as Record<string, unknown>)[key] = value;
-    }
-  }
-  const mode = splits.find(input => input.checked)?.value;
-  if (mode && mode !== formBase.tcp_strategy.split_mode) next.tcp_strategy.split_mode = mode;
-  const fake = fakes.find(input => input.checked)?.value;
-  if (fake && fake !== formBase.engine.fake_mode) next.engine.fake_mode = fake;
-  if (stopPolicy.value !== formBase.general.on_stop_discord_action) next.general.on_stop_discord_action = stopPolicy.value;
-  if (JSON.stringify(apps) !== JSON.stringify(formBase.custom_apps)) next.custom_apps = apps;
+  if (!formBase) throw new Error("Ayarlar henüz yüklenmedi.");
+  const next = structuredClone(formBase);
+  for (const {group, key, read} of fields) (next[group] as Record<string, unknown>)[key] = read();
+  next.custom_apps = structuredClone(apps);
   return next;
 }
 /** Leaves the settings. The first attempt with unsaved changes only warns. */
 function leaveSettings() {
   if (!latest || !formBase || pending) return;
-  if (!warned && JSON.stringify(collect()) !== JSON.stringify(latest.settings)) {
+  if (!warned && JSON.stringify(collect()) !== JSON.stringify(formBase)) {
     warned = true;
     notify("Değişiklikler kaydedilmedi. Kaydedin veya vazgeçmek için bir kez daha geri dönün.", "warning");
     return;
@@ -728,9 +743,17 @@ function disarmReset() {
   resetTimer = undefined;
   setText("reset", "Varsayılana dön");
 }
-async function finishSettings(command: string, args?: {settings: Preferences}) {
-  await invoke(command, args);
-  render(await invoke<Snapshot>("get_state"));
+/** The backend stores only what differs between `base` and `settings`, so changes from elsewhere are kept. */
+async function store(command: "save_settings" | "reset_settings", args?: {base: Preferences; settings: Preferences}) {
+  try {
+    await invoke(command, args);
+  } finally {
+    // A failed call may have stored the settings as well. Without an answer the next status event tells.
+    await invoke<Snapshot>("get_state").then(render, () => undefined);
+  }
+}
+async function finishSettings(...args: Parameters<typeof store>) {
+  await store(...args);
   closeSettings();
 }
 
@@ -764,7 +787,7 @@ approve.onclose = () => { approved = undefined; };
 element("settings-form").onsubmit = event => {
   event.preventDefault();
   if (button("save").disabled) return;
-  void perform(() => finishSettings("save_settings", {settings: collect()}), "Ayarlar kaydedildi.");
+  void perform(() => finishSettings("save_settings", {base: structuredClone(formBase!), settings: collect()}), "Ayarlar kaydedildi.");
 };
 button("reset").onclick = () => {
   if (resetTimer === undefined) {
@@ -814,10 +837,8 @@ button("test-apply").onclick = () => {
   const settings = structuredClone(latest.settings);
   settings.tcp_strategy.split_mode = offer.split_mode;
   settings.tcp_strategy.reverse_order = offer.reverse_order;
-  void perform(async () => {
-    await invoke("save_settings", {settings});
-    render(await invoke<Snapshot>("get_state"));
-  }, "Bağlantı stratejisi kaydedildi.");
+  const base = structuredClone(latest.settings);
+  void perform(() => store("save_settings", {base, settings}), "Bağlantı stratejisi kaydedildi.");
 };
 button("logs").onclick = () => void perform(() => invoke("open_logs_folder"));
 function showReport(text: string, saved: boolean) {
