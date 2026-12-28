@@ -72,7 +72,8 @@ WinDivertManager::WinDivertManager(EngineConfig config)
       flow_tracker_(process_tracker_, config_.flow_config),
       socket_monitor_(flow_tracker_, config_.enable_ipv6),
       dpi_engine_(config_.dpi_config),
-      dns_fixer_(config_.dns_fix, log_, config_.process_config.enabled_profiles),
+      dns_fixer_(config_.dns_fix, log_, config_.process_config.enabled_profiles,
+                 {.learning = config_.dns_learning}),
       probes_(config_.process_config.enabled_profiles, config_.enable_ipv6) {}
 
 WinDivertManager::~WinDivertManager() {

@@ -34,6 +34,7 @@ struct EngineConfig {
     ProcessTrackerConfig process_config{};
     DpiEngineConfig dpi_config{};
     bool dns_fix{true};
+    bool dns_learning{false};
     std::filesystem::path log_path;
     std::string start_args;
 };

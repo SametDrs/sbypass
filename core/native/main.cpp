@@ -443,6 +443,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
     cfg.process_config.enabled_profiles = enabled_profiles;
     cfg.process_config.custom_apps = std::move(*custom_apps);
     cfg.dns_fix = dns_fix;
+    cfg.dns_learning = dns_learning;
     cfg.dpi_config = dpi_cfg;
     cfg.log_path = log_path;
     if (!log_path.empty()) {
