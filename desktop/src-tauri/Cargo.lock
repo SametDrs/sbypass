@@ -2992,6 +2992,9 @@ dependencies = [
 name = "sbypass"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "tauri",
@@ -3000,6 +3003,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
+ "tokio-rustls",
  "windows 0.101.0",
  "windows-sys 0.61.2",
 ]

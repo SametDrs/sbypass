@@ -1,9 +1,12 @@
 mod autostart;
 mod child;
+mod conntest;
 mod discord;
 mod engine;
+mod fallback;
 mod ipc;
 mod ping;
+mod probe;
 mod restart;
 mod sdpi_check;
 mod settings;
@@ -14,39 +17,16 @@ use engine::{Engine, Exit, Failure};
 use restart::{Next, Restart};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::{RwLock, atomic::{AtomicBool,Ordering}}, time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::{path::PathBuf, sync::{RwLock, atomic::{AtomicBool,AtomicUsize,Ordering}}, time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 type Action = Result<(),String>;
 
 #[derive(Clone,Copy,PartialEq,Eq,Serialize)]
 #[serde(rename_all="lowercase")]
 pub enum Phase { Stopped, Starting, Running, Stopping, Error }
-
-const PRESETS: [(&str,bool);3] = [("record_and_sni",true),("sni_middle",true),("first_byte",false)];
-
-/// Runtime-only strategy fallback for the current engine run. Never persisted to settings.
-#[derive(Default)]
-struct Fallback { switches: u8, failures: u8 }
-
-impl Fallback {
-    /// `reachable` is `None` when the Discord TCP probe was not measured on this poll.
-    fn observe(&mut self, enabled: bool, discord: bool, reachable: Option<bool>) -> bool {
-        if !enabled || !discord || reachable == Some(true) { self.failures = 0; return false; }
-        if reachable != Some(false) { return false; }
-        self.failures = self.failures.saturating_add(1);
-        self.due()
-    }
-    fn due(&self) -> bool { self.switches < 2 && self.failures >= 8 }
-    fn switched(&mut self) { self.switches += 1; self.failures = 0; }
-}
-
-fn next_strategy(current: &Value) -> (&'static str,bool) {
-    let index = PRESETS.iter().position(|(s,r)|current["split_mode"] == *s && current["reverse_order"] == *r).unwrap_or(0);
-    PRESETS[(index+1)%PRESETS.len()]
-}
 
 struct Runtime {
     files: settings::Files,
@@ -62,9 +42,12 @@ struct Runtime {
     revision: u64,
     /// Bumped whenever the engine child or lifecycle phase changes; stale I/O results are discarded.
     generation: u64,
-    fallback: Fallback,
-    /// Active runtime-only fallback strategy (split_mode, reverse_order).
-    strategy: Option<(&'static str,bool)>,
+    /// Schedules the background checks of the automatic strategy fallback.
+    monitor: fallback::Monitor,
+    /// Active runtime-only fallback strategy. Never persisted to settings.
+    strategy: Option<fallback::Strategy>,
+    /// The engine may be using another strategy than `effective`, because a test left it so or a restore failed.
+    unsettled: bool,
     /// Automatic restarts after an unexpected engine exit. A restart is only pending while `child` is `None`.
     restart: Restart,
     updates: update::Updates,
@@ -73,8 +56,14 @@ struct Runtime {
 struct Shared {
     /// Short-lived state lock. Never held across IPC, ping or blocking work.
     runtime: Mutex<Runtime>,
-    /// Serializes user operations (start, stop, save, quit), fallback switches, automatic restarts and installing an update.
+    /// Serializes user operations (start, stop, save, quit), connection tests, automatic restarts and installing an update.
+    /// Operations of the user take it with `claim`.
     ops: Mutex<()>,
+    /// User operations waiting for `ops`. A connection test gives way to them.
+    wanted: AtomicUsize,
+    /// A connection test requested by the user is waiting or running.
+    testing: AtomicBool,
+    test_cancelled: AtomicBool,
     latest: RwLock<Value>,
     loaded: AtomicBool,
     hide_notified: AtomicBool,
@@ -87,7 +76,7 @@ impl Runtime {
         let mut value = self.status.clone();
         if value.get("ok").is_none() {
             value["ok"] = json!(self.phase != Phase::Error);
-            value["engine_version"] = json!("0.1.0");
+            value["engine_version"] = json!(env!("CARGO_PKG_VERSION"));
             value["mode"] = self.prefs["engine"]["mode"].clone();
             value["ipv6"] = self.prefs["engine"]["ipv6"].clone();
             value["network_filter"] = json!("");
@@ -201,6 +190,15 @@ async fn toast(app: &AppHandle, message: impl Into<String>) {
     }
 }
 
+/// Takes `Shared::ops` for the user. A running connection test restores the strategy and releases it first.
+async fn claim(state: &Shared) -> MutexGuard<'_,()> {
+    struct Waiting<'a>(&'a AtomicUsize);
+    impl Drop for Waiting<'_> { fn drop(&mut self) { self.0.fetch_sub(1,Ordering::AcqRel); } }
+    state.wanted.fetch_add(1,Ordering::AcqRel);
+    let _waiting = Waiting(&state.wanted);
+    state.ops.lock().await
+}
+
 /// Completes once the user asked to quit.
 async fn quit_requested(state: &Shared) {
     while !state.quitting.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; }
@@ -218,8 +216,9 @@ async fn start_op(app: &AppHandle, launch_discord: bool) -> Result<(),Failure> {
         rt.ping = None;
         rt.polls = 0;
         rt.status = json!({});
-        rt.fallback = Fallback::default();
+        rt.monitor = fallback::Monitor::default();
         rt.strategy = None;
+        rt.unsettled = false;
         rt.bump();
         rt.transition(app,Phase::Starting);
         let log_file = rt.files.log_file("engine.log").map_err(|e| format!("Motor günlük dosyası kullanılamıyor: {e}"));
@@ -360,6 +359,9 @@ async fn save_op(app: &AppHandle, next: Value) -> Action {
         let drop_override = rt.prefs["tcp_strategy"] != next["tcp_strategy"] || next["general"]["auto_fallback"] != true;
         if drop_override && rt.strategy.take().is_some() { rt.warning.clear(); }
         rt.prefs = next;
+        // The engine may still use a dropped override until it confirms the new configuration below.
+        rt.unsettled = rt.child.is_some();
+        rt.monitor = fallback::Monitor::default();
         rt.files.log("INFO","Ayarlar kaydedildi.",&rt.prefs);
         rt.publish(app);
         (restart, rt.child.as_ref().map(Engine::pipe), rt.effective())
@@ -375,43 +377,9 @@ async fn save_op(app: &AppHandle, next: Value) -> Action {
             rt.publish(app);
             return Err(rt.warning.clone());
         }
+        state.runtime.lock().await.unsettled = false;
     }
     Ok(())
-}
-
-/// Applies one runtime-only fallback switch. Skipped when a user operation holds `ops`.
-async fn fallback(app: &AppHandle, generation: u64) {
-    let state = app.state::<Shared>();
-    let Ok(_ops) = state.ops.try_lock() else { return; };
-    if state.quitting.load(Ordering::Acquire) { return; }
-    let (pipe, next, strategy) = {
-        let mut rt = state.runtime.lock().await;
-        if rt.generation != generation || rt.phase != Phase::Running || !rt.fallback.due() { return; }
-        let Some(pipe) = rt.child.as_ref().map(Engine::pipe) else { return; };
-        let mut next = rt.effective();
-        let strategy = next_strategy(&next["tcp_strategy"]);
-        next["tcp_strategy"]["split_mode"] = json!(strategy.0);
-        next["tcp_strategy"]["reverse_order"] = json!(strategy.1);
-        // Counted before the attempt so a failing engine cannot cause unbounded retries.
-        rt.fallback.switched();
-        (pipe, next, strategy)
-    };
-    let result = engine::configure(&pipe,&next).await;
-    let mut guard = state.runtime.lock().await;
-    let rt = &mut *guard;
-    if rt.generation != generation { return; }
-    match result {
-        Ok(()) => {
-            rt.strategy = Some(strategy);
-            rt.warning = format!("Yedek bağlantı stratejisi devrede ({}).",strategy.0);
-            rt.files.log("INFO",&rt.warning,&rt.prefs);
-        }
-        Err(e) => {
-            rt.warning = format!("Yedek bağlantı stratejisi uygulanamadı: {e}");
-            rt.files.log("WARNING",&rt.warning,&rt.prefs);
-        }
-    }
-    rt.publish(app);
 }
 
 /// Runs a due automatic restart. Only called from the poll loop, so restarts never overlap.
@@ -494,13 +462,8 @@ async fn poll(app: &AppHandle) {
                 rt.error.clear();
                 rt.polls = rt.polls.wrapping_add(1);
                 if let Some(ms) = measured { rt.ping = ms; }
-                let discord = live["stats"]["active_discord_processes"].as_u64().unwrap_or(0) > 0;
-                let enabled = rt.prefs["general"]["auto_fallback"] == true;
-                let due = rt.fallback.observe(enabled,discord,measured.map(|ms| ms.is_some()));
                 rt.status = live;
                 rt.publish(app);
-                drop(guard);
-                if due { fallback(app,generation).await; }
                 return;
             }
             Err(e) => {
@@ -541,7 +504,7 @@ async fn lifecycle(app: AppHandle, start: Option<bool>) -> Action {
     let state = app.state::<Shared>();
     let previous = get_state(app.clone());
     if start.is_none() && matches!(previous["engine_state"].as_str(),Some("starting"|"stopping")) { return Ok(()); }
-    let _ops = state.ops.lock().await;
+    let _ops = claim(state.inner()).await;
     if state.quitting.load(Ordering::Acquire) { return Ok(()); }
     let start = {
         let mut rt = state.runtime.lock().await;
@@ -580,12 +543,18 @@ async fn install_update(app: AppHandle) { update::install(&app).await }
 #[tauri::command]
 async fn save_settings(app: AppHandle, settings: Value) -> Action {
     let state = app.state::<Shared>();
-    let _ops = state.ops.lock().await;
+    let _ops = claim(state.inner()).await;
     if state.quitting.load(Ordering::Acquire) { return Err("Uygulama kapanıyor.".into()); }
     save_op(&app,settings::normalize(&settings)).await
 }
 #[tauri::command]
 async fn reset_settings(app: AppHandle) -> Action { save_settings(app,settings::defaults()).await }
+
+/// Tests the connection of the enabled profiles. Changes no settings.
+#[tauri::command]
+async fn test_connection(app: AppHandle) -> Result<Value,String> { conntest::run(&app).await }
+#[tauri::command]
+fn cancel_test(app: AppHandle) { app.state::<Shared>().test_cancelled.store(true,Ordering::Release); }
 
 #[tauri::command]
 async fn launch_discord(app: AppHandle) -> Action {
@@ -619,7 +588,7 @@ fn begin_quit(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<Shared>();
-        let ops = state.ops.lock().await;
+        let ops = claim(state.inner()).await;
         if stop_op(&app,true).await.is_err() {
             state.quitting.store(false,Ordering::Release);
             drop(ops);
@@ -650,12 +619,14 @@ pub fn run() {
             let updates = update::Updates::load(&files,update_failed);
             let runtime = Runtime { files,resources:app.path().resource_dir()?,prefs,phase:Phase::Stopped,child:None,
                 status:json!({}),error:String::new(),warning,ping:None,polls:0,revision:0,generation:0,
-                fallback:Fallback::default(),strategy:None,restart:Restart::default(),updates };
+                monitor:fallback::Monitor::default(),strategy:None,unsettled:false,restart:Restart::default(),updates };
             app.manage(Shared {latest:RwLock::new(runtime.snapshot()),runtime:Mutex::new(runtime),ops:Mutex::new(()),
+                wanted:0.into(),testing:false.into(),test_cancelled:false.into(),
                 loaded:false.into(),hide_notified:false.into(),quitting:false.into(),finished:false.into()});
             tray::install(app.handle())?;
             let app = app.handle().clone();
             tauri::async_runtime::spawn(update::watch(app.clone()));
+            tauri::async_runtime::spawn(conntest::watch(app.clone()));
             tauri::async_runtime::spawn(async move {
                 if resume_protection { resume(&app).await; }
                 else if connect { let _ = start_engine(app.clone()).await; }
@@ -684,7 +655,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![get_state,ui_ready,start_engine,stop_engine,toggle,save_settings,
-            reset_settings,launch_discord,repair_discord,open_logs_folder,open_github,
+            reset_settings,test_connection,cancel_test,launch_discord,repair_discord,open_logs_folder,open_github,
             check_update,install_update,quit_app])
         .build(tauri::generate_context!());
     match application {

@@ -25,6 +25,12 @@ interface Snapshot {
   settings: Preferences;
 }
 
+type Outcome = "ok" | "offline" | "no_resolver" | "dns" | "tcp" | "tls" | "certificate" | "not_applied";
+interface TestResult {
+  profiles: { id: "discord" | "roblox"; outcome: Outcome; fixed: boolean }[];
+  suggestion: { split_mode: string; reverse_order: boolean; label: string; active: boolean } | null;
+}
+
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   const node = document.getElementById(id);
   if (!node) throw new Error(`Arayüz öğesi bulunamadı: ${id}`);
@@ -39,7 +45,22 @@ const phaseText: Record<Phase, [string, string]> = {
   error: ["Hata", "Yeniden denemek için güç düğmesine basın."],
 };
 const restartText: [string, string] = ["Yeniden başlatılacak", "Vazgeçmek için güç düğmesine basın."];
+/** Tone, result and suggestion of a connection test. */
+const outcomeText: Record<Outcome, [string, string, string]> = {
+  ok: ["success", "Çalışıyor", ""],
+  offline: ["error", "İnternet yok", "İnternet bağlantınızı denetleyip yeniden deneyin."],
+  no_resolver: ["warning", "Test edilemedi", "Güvenli DNS sunucularına ulaşılamadı. Güvenlik duvarınızı veya ağınızı denetleyin."],
+  dns: ["error", "DNS engelli", "Windows doğru adresi alamıyor. Ayarlardan DNS düzeltmeyi açın; açıksa korumayı kapatıp yeniden başlatın."],
+  tcp: ["error", "Sunucuya ulaşılamıyor", "Adres engelli veya hizmet kapalı olabilir. Bir süre sonra yeniden deneyin."],
+  tls: ["error", "Engel aşılamadı", "Bağlantı site adına göre kesiliyor. Ayarlardan başka bir sahte paket seçeneği deneyin."],
+  certificate: ["error", "Sertifika sorunu", "Araya giren bir antivirüs veya ağ olabilir. Bilgisayarın saatini de denetleyin."],
+  not_applied: ["warning", "Kesin sonuç yok", "Koruma test bağlantısına uygulanamadı. Antivirüsün HTTPS taramasını kapatıp yeniden deneyin."],
+};
 let latest: Snapshot | undefined;
+let testing = false;
+let testResult: TestResult | undefined;
+/** State the shown test result belongs to; the result is hidden once it changes. */
+let testKey = "";
 let formBase: Preferences | undefined;
 let pending = false;
 let feedback = "";
@@ -69,6 +90,8 @@ function controls() {
   const installing = stage === "installing";
   button("power").disabled = pending || installing || !phase || phase === "starting" || phase === "stopping";
   button("launch").disabled = pending || !latest || (latest.stats?.active_discord_processes ?? 0) > 0;
+  button("test-run").disabled = testing || !latest;
+  button("test-apply").disabled = pending || installing;
   for (const id of ["repair", "settings-open", "reset", "logs"]) button(id).disabled = pending || !latest;
   button("update-install").disabled = stage !== "idle";
   button("update-check").disabled = stage !== "idle";
@@ -91,6 +114,52 @@ function renderUpdate({stage, version, percent, error}: Snapshot["update"]) {
   element<HTMLProgressElement>("update-progress").value = percent;
   button("update-install").hidden = busy || !version;
   button("update-install").textContent = error ? "Yeniden dene" : "Güncelle";
+}
+function currentTestKey() {
+  if (!latest) return "";
+  const {profiles, engine, tcp_strategy} = latest.settings;
+  return JSON.stringify([latest.engine_state === "running", profiles, engine, tcp_strategy]);
+}
+function testRow(title: string, tone: string, result: string, hint: string) {
+  const row = document.createElement("li");
+  row.dataset.tone = tone;
+  const line = document.createElement("div");
+  line.className = "test-line";
+  const status = document.createElement("span");
+  status.textContent = result;
+  line.append(title, status);
+  row.append(line);
+  if (hint) {
+    const text = document.createElement("p");
+    text.textContent = hint;
+    row.append(text);
+  }
+  return row;
+}
+function showTest(note: string, result?: TestResult) {
+  testResult = result;
+  testKey = currentTestKey();
+  element("test-note").textContent = note;
+  const names = {discord: "Discord", roblox: "Roblox"};
+  const list = (result?.profiles ?? []).map(({id, outcome, fixed}) => {
+    const [tone, text, hint] = outcomeText[outcome];
+    return testRow(names[id], tone, text, fixed ? "Başka bir bağlantı stratejisi bu hedefi açıyor." : hint);
+  });
+  if (result && latest?.settings.profiles.browsers) list.push(testRow("Tarayıcılar", "", "Sabit test hedefi yok", ""));
+  element("test-results").replaceChildren(...list);
+  const offer = result?.suggestion;
+  element("test-offer").hidden = !offer;
+  element("test-offer-text").textContent = !offer ? ""
+    : offer.active ? `Şu anda yedek strateji çalışıyor (${offer.label}). Kalıcı yapılsın mı?`
+    : `Çalışan strateji: ${offer.label}. Ayarlara kaydedilsin mi?`;
+  element("test-cancel").hidden = !testing;
+  element("test-close").hidden = testing;
+  element("test").hidden = false;
+  controls();
+}
+function hideTest() {
+  testResult = undefined;
+  element("test").hidden = true;
 }
 function render(snapshot: Snapshot) {
   if (latest && latest.revision > snapshot.revision) return;
@@ -118,6 +187,7 @@ function render(snapshot: Snapshot) {
   element("presence").classList.toggle("online", online);
   element("app-version").textContent = `v${snapshot.app_version}`;
   renderUpdate(snapshot.update);
+  if (!testing && !element("test").hidden && testKey !== currentTestKey()) hideTest();
   banner();
   controls();
 }
@@ -232,6 +302,41 @@ button("reset").onclick = () => void perform(() => finishSettings("reset_setting
 button("power").onclick = () => void perform(() => invoke("toggle"));
 button("launch").onclick = () => void perform(() => invoke("launch_discord"), "Discord başlatıldı.");
 button("repair").onclick = () => void perform(() => invoke("repair_discord"), "Bağlantı onarıldı.");
+// Not run through `perform`: protection stays controllable during a test, which gives way to it.
+button("test-run").onclick = async () => {
+  if (testing || !latest) return;
+  if (latest.engine_state !== "running") {
+    showTest("Bağlantı testi için korumanın açık olması gerekir. Güç düğmesine basıp yeniden deneyin.");
+    return;
+  }
+  testing = true;
+  button("test-cancel").disabled = false;
+  showTest("Hedeflere bağlanılıyor. Engel aşılamazsa diğer stratejiler de denenir; bu bir dakikayı bulabilir.");
+  try {
+    const result = await invoke<TestResult>("test_connection");
+    testing = false;
+    showTest("", result);
+  } catch (e) {
+    testing = false;
+    showTest(String(e));
+  }
+};
+button("test-cancel").onclick = () => {
+  button("test-cancel").disabled = true;
+  void invoke("cancel_test").catch(e => notify(String(e)));
+};
+button("test-close").onclick = () => { hideTest(); button("test-run").focus(); };
+button("test-apply").onclick = () => {
+  const offer = testResult?.suggestion;
+  if (!latest || !offer) return;
+  const settings = structuredClone(latest.settings);
+  settings.tcp_strategy.split_mode = offer.split_mode;
+  settings.tcp_strategy.reverse_order = offer.reverse_order;
+  void perform(async () => {
+    await invoke("save_settings", {settings});
+    render(await invoke<Snapshot>("get_state"));
+  }, "Bağlantı stratejisi kaydedildi.");
+};
 button("logs").onclick = () => void perform(() => invoke("open_logs_folder"));
 // Not run through `perform`: protection stays controllable while an update is checked or downloaded.
 button("update-check").onclick = async () => {

@@ -174,3 +174,27 @@ main::-webkit-scrollbar, .settings-scroll::-webkit-scrollbar { display: none; }
 #update-progress { width: 100%; height: 4px; margin-top: 4px; accent-color: var(--mint); }
 #update-install { flex: none; height: 32px; padding: 0 14px; background: var(--mint); color: #0a271a; border-color: transparent; }
 #update-install:hover:enabled { background: #67e5ad; }
+
+#test {
+  flex: none; max-height: 330px; overflow-y: auto; padding: 12px 20px 14px; background: var(--surface);
+  border-top: 1px solid var(--line); font-size: 12px; scrollbar-width: thin; animation: appear 200ms ease-out;
+}
+.test-heading { display: flex; align-items: center; justify-content: space-between; }
+.test-heading h2 { font-size: 14px; font-weight: 620; letter-spacing: -.2px; }
+#test-close { padding: 4px; border: 0; background: transparent; color: #a8b0bf; }
+#test-close .icon { width: 15px; height: 15px; }
+#test-note { margin-top: 4px; color: #a3acbd; line-height: 1.45; }
+#test-note:empty, #test-results:empty { display: none; }
+#test-results { list-style: none; margin: 4px 0 0; padding: 0; }
+#test-results li { padding: 8px 0; }
+#test-results li + li { border-top: 1px solid var(--line); }
+.test-line { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; font-weight: 600; }
+.test-line span { color: var(--muted); text-align: right; }
+[data-tone="success"] > .test-line span { color: var(--mint); }
+[data-tone="warning"] > .test-line span { color: var(--amber); }
+[data-tone="error"] > .test-line span { color: var(--red); }
+#test-results p { margin-top: 3px; color: #a3acbd; line-height: 1.45; }
+.test-offer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; padding: 9px 11px; border-radius: 8px; background: #14251f; line-height: 1.45; }
+#test-apply { flex: none; height: 32px; padding: 0 14px; background: var(--mint); color: #0a271a; border-color: transparent; }
+#test-apply:hover:enabled { background: #67e5ad; }
+#test-cancel { width: 100%; height: 33px; margin-top: 10px; background: transparent; }

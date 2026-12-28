@@ -52,7 +52,14 @@
       </section>
       <p class="isolation"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg>Yalnızca seçili hedeflerin trafiği işlenir.</p>
     </main>
-    <footer><button id="settings-open"><svg class="icon" aria-hidden="true"><use href="#i-gear"></use></svg> Ayarlar</button><div><button id="github" title="GitHub profilini aç" aria-label="GitHub profilini aç"><svg class="icon" aria-hidden="true"><use href="#i-code"></use></svg></button><span class="version" id="app-version"></span></div></footer>
+    <section id="test" aria-labelledby="test-title" hidden>
+      <div class="test-heading"><h2 id="test-title">Bağlantı testi</h2><button id="test-close" type="button" aria-label="Test sonucunu kapat"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button></div>
+      <p id="test-note" role="status"></p>
+      <ul id="test-results" aria-live="polite"></ul>
+      <div class="test-offer" id="test-offer" hidden><span id="test-offer-text"></span><button id="test-apply" type="button">Uygula</button></div>
+      <button id="test-cancel" type="button" hidden>Testi iptal et</button>
+    </section>
+    <footer><button id="settings-open"><svg class="icon" aria-hidden="true"><use href="#i-gear"></use></svg> Ayarlar</button><button id="test-run" type="button"><svg class="icon" aria-hidden="true"><use href="#i-ping"></use></svg> Bağlantıyı test et</button><div><button id="github" title="GitHub profilini aç" aria-label="GitHub profilini aç"><svg class="icon" aria-hidden="true"><use href="#i-code"></use></svg></button><span class="version" id="app-version"></span></div></footer>
   </div>
   <section id="settings-panel" aria-labelledby="settings-title" inert>
     <header class="panel-header"><button id="back" aria-label="Ana ekrana dön"><svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg></button><h1 id="settings-title">Ayarlar</h1></header>
