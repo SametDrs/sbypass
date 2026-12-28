@@ -1,10 +1,12 @@
 use tauri::{menu::{Menu,MenuItem}, tray::{MouseButton,MouseButtonState,TrayIconBuilder,TrayIconEvent}, AppHandle, Manager};
-use crate::Phase;
+use crate::{autostart::xml_escape, Phase};
 use windows::{core::HSTRING, Data::Xml::Dom::XmlDocument, UI::Notifications::{ToastNotification,ToastNotificationManager}};
 
-pub fn first_hide_notification() -> windows::core::Result<()> {
+/// Shows a Windows toast.
+pub fn notify(message: &str) -> windows::core::Result<()> {
     let doc = XmlDocument::new()?;
-    doc.LoadXml(&HSTRING::from(r#"<toast duration="short"><visual><binding template="ToastGeneric"><text>sbypass</text><text>sbypass sistem tepsisinde çalışmaya devam ediyor.</text></binding></visual></toast>"#))?;
+    let message = xml_escape(message);
+    doc.LoadXml(&HSTRING::from(format!(r#"<toast duration="short"><visual><binding template="ToastGeneric"><text>sbypass</text><text>{message}</text></binding></visual></toast>"#)))?;
     let notification = ToastNotification::CreateToastNotification(&doc)?;
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("com.sbypass.app"))?.Show(&notification)
 }

@@ -1,6 +1,6 @@
 use crate::{autostart, child::Child, ipc::Pipe, sdpi_check::sdpi_engine_running, settings::enabled_profiles};
 use serde_json::{json, Value};
-use std::{path::Path, process::Command, sync::Arc, time::Duration};
+use std::{fmt, path::Path, process::Command, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout_at, Instant};
 
 pub fn engine_args(settings: &Value, pipe: &str, gui_pid: u32, log: &Path, sid: Option<&str>) -> Vec<String> {
@@ -41,6 +41,38 @@ pub fn engine_exit_message(code: i32, sdpi_running: bool) -> String {
     }
 }
 
+/// The engine could not claim its single-instance mutex.
+const EXIT_MUTEX_HELD: i32 = 3;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Exit { code: i32, sdpi_running: bool }
+
+impl Exit {
+    /// The exit the engine would report while SDPI holds its mutex.
+    pub const SDPI_RUNNING: Self = Self { code: EXIT_MUTEX_HELD, sdpi_running: true };
+}
+
+/// Why an engine did not start or did not keep running.
+#[derive(Debug)]
+pub enum Failure { Exited(Exit), Other(String) }
+
+impl Failure {
+    /// Another engine owns the machine; retrying cannot help and must be left to the user.
+    pub fn mutex_held(&self) -> bool { matches!(self,Self::Exited(exit) if exit.code == EXIT_MUTEX_HELD) }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exited(exit) => f.write_str(&engine_exit_message(exit.code,exit.sdpi_running)),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for Failure { fn from(message: String) -> Self { Self::Other(message) } }
+impl From<Failure> for String { fn from(failure: Failure) -> Self { failure.to_string() } }
+
 pub struct Engine {
     child: Child,
     pipe: Arc<Pipe>,
@@ -74,16 +106,19 @@ impl Engine {
             ["ipv6", "dns_fix", "mode", "fake_mode"].iter().any(|key| self.launch_config[key] != settings["engine"][key])
     }
 
-    pub fn exited(&self) -> Result<Option<String>, String> {
+    pub fn exited(&self) -> Result<Option<Exit>, String> {
         let exit = self.child.exit_code().map_err(|e| e.to_string())?;
-        Ok(exit.map(|code| engine_exit_message(code as i32, code == 3 && sdpi_engine_running())))
+        Ok(exit.map(|code| {
+            let code = code as i32;
+            Exit { code, sdpi_running: code == EXIT_MUTEX_HELD && sdpi_engine_running() }
+        }))
     }
 
-    pub async fn ready(&self) -> Result<(),String> {
+    pub async fn ready(&self) -> Result<(),Failure> {
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut last = String::new();
         while Instant::now() < deadline {
-            if let Some(error) = self.exited()? { return Err(error); }
+            if let Some(exit) = self.exited()? { return Err(Failure::Exited(exit)); }
             match timeout_at(deadline,self.pipe.request(json!({"cmd":"ping"}))).await {
                 Ok(Ok(reply)) if reply["running"] == true => return Ok(()),
                 Ok(Err(e)) => last = e,
@@ -92,7 +127,7 @@ impl Engine {
             }
             tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))).await;
         }
-        Err(format!("Motor sekiz saniye içinde hazır olmadı. {last}"))
+        Err(Failure::Other(format!("Motor sekiz saniye içinde hazır olmadı. {last}")))
     }
 
     pub fn pipe(&self) -> Arc<Pipe> { self.pipe.clone() }
@@ -146,6 +181,16 @@ mod tests {
         assert_eq!(engine_exit_message(3, true), "SDPI çalışıyor. sbypass'ı başlatmadan önce SDPI'yi kapatın.");
         assert!(engine_exit_message(3, false).contains("başka bir sbypass motoru"));
         assert_eq!(engine_exit_message(1, true), "Motor kapandı (1).");
+    }
+
+    #[test]
+    fn only_exit_code_three_means_the_mutex_is_held() {
+        assert!(Failure::Exited(Exit::SDPI_RUNNING).mutex_held());
+        assert!(Failure::Exited(Exit { code: 3, sdpi_running: false }).mutex_held());
+        for code in [0, 1, 4, -1073741819] {
+            assert!(!Failure::Exited(Exit { code, sdpi_running: false }).mutex_held());
+        }
+        assert!(!Failure::Other(engine_exit_message(3, false)).mutex_held());
     }
 }
 

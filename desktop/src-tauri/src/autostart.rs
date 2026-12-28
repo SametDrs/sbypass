@@ -41,7 +41,7 @@ pub fn run_hidden(command: &mut Command, limit: Duration) -> io::Result<()> {
     }
 }
 
-fn xml_escape(value: &str) -> String {
+pub fn xml_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {

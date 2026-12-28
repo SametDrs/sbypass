@@ -18,7 +18,7 @@ interface Snapshot {
   last_error?: string;
   last_warning?: string;
   ping_ms?: number | null;
-  stats?: { active_discord_processes?: number; uptime_ms?: number; dns_queries_fixed?: number };
+  stats?: { active_discord_processes?: number; uptime_ms?: number; dns_queries_fixed?: number; dns_poison_replaced?: number };
   settings: Preferences;
 }
 
@@ -87,7 +87,7 @@ function render(snapshot: Snapshot) {
   const seconds = Math.floor((stats?.uptime_ms ?? 0) / 1000);
   element("uptime").textContent = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map(n => String(n).padStart(2, "0")).join(":");
-  element("dns-value").textContent = number.format(stats?.dns_queries_fixed ?? 0);
+  element("dns-value").textContent = number.format((stats?.dns_queries_fixed ?? 0) + (stats?.dns_poison_replaced ?? 0));
   const online = (stats?.active_discord_processes ?? 0) > 0;
   element("presence").textContent = online ? "Çalışıyor" : "Çalışmıyor";
   element("presence").classList.toggle("online", online);

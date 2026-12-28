@@ -4,14 +4,16 @@ mod discord;
 mod engine;
 mod ipc;
 mod ping;
+mod restart;
 mod sdpi_check;
 mod settings;
 mod tray;
 
-use engine::Engine;
+use engine::{Engine, Exit, Failure};
+use restart::{Next, Restart};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::{RwLock, atomic::{AtomicBool,Ordering}}, time::{Duration,SystemTime,UNIX_EPOCH}};
+use std::{path::PathBuf, sync::{RwLock, atomic::{AtomicBool,Ordering}}, time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
@@ -62,12 +64,14 @@ struct Runtime {
     fallback: Fallback,
     /// Active runtime-only fallback strategy (split_mode, reverse_order).
     strategy: Option<(&'static str,bool)>,
+    /// Automatic restarts after an unexpected engine exit. A restart is only pending while `child` is `None`.
+    restart: Restart,
 }
 
 struct Shared {
     /// Short-lived state lock. Never held across IPC, ping or blocking work.
     runtime: Mutex<Runtime>,
-    /// Serializes user operations (start, stop, save, quit) and fallback switches.
+    /// Serializes user operations (start, stop, save, quit), fallback switches and automatic restarts.
     ops: Mutex<()>,
     latest: RwLock<Value>,
     loaded: AtomicBool,
@@ -104,7 +108,8 @@ impl Runtime {
                 "packets_invalid_passthrough","packets_modified","packets_non_discord_modified","tls_client_hellos_detected",
                 "tcp_packets_segmented","tcp_segments_injected","quic_packets_dropped_discord","bytes_discord_out",
                 "bytes_discord_in","pending_enqueued","pending_hit_discord","pending_hit_non_discord","pending_timeout_passthrough",
-                "pending_overflow_passthrough","dns_queries_seen","dns_queries_fixed","dns_doh_failures","dns_cache_hits"] {
+                "pending_overflow_passthrough","dns_queries_seen","dns_queries_fixed","dns_doh_failures","dns_cache_hits",
+                "dns_poison_replaced","tls_client_hellos_sni_missing"] {
                 if value["stats"][name].is_null() { value["stats"][name] = json!(0); }
             }
         }
@@ -140,6 +145,28 @@ impl Runtime {
 
     fn bump(&mut self) { self.generation = self.generation.wrapping_add(1); }
 
+    /// Enters the error phase after losing an engine without a user request and schedules the automatic
+    /// restart when one is allowed. Returns the toast to show: only the first loss and giving up notify.
+    fn engine_lost(&mut self, app: &AppHandle, failure: &Failure) -> Option<&'static str> {
+        let quitting = app.state::<Shared>().quitting.load(Ordering::Acquire);
+        let message = failure.to_string();
+        let reason = message.trim_end().trim_end_matches('.');
+        let (error, toast) = match self.restart.lost(!quitting && !failure.mutex_held(),Instant::now()) {
+            Next::Retry { attempt, delay } => (
+                format!("{reason}. {} saniye içinde yeniden başlatılacak (deneme {attempt}/{}).",delay.as_secs(),restart::DELAYS.len()),
+                (attempt == 1).then_some("Motor beklenmedik şekilde kapandı. Yeniden başlatılıyor."),
+            ),
+            Next::Exhausted => (
+                format!("{reason}. Otomatik yeniden başlatma denemeleri tükendi."),
+                Some("Motor çalışır durumda tutulamadı. Koruma kapalı."),
+            ),
+            Next::Refused => (message, (!quitting).then_some("Başka bir motor çalıştığı için koruma kapandı.")),
+        };
+        self.error = error;
+        self.transition(app,Phase::Error);
+        toast
+    }
+
     /// Persisted settings plus the runtime-only fallback strategy.
     fn effective(&self) -> Value {
         let mut value = self.prefs.clone();
@@ -155,11 +182,21 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T,String> + S
     tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
 }
 
-/// Caller must hold `Shared::ops`.
-async fn start_op(app: &AppHandle, launch_discord: bool) -> Action {
+/// Shows a toast without blocking the async runtime. Must not be called with the runtime lock held.
+async fn toast(app: &AppHandle, message: &'static str) {
+    if let Err(e) = blocking(move || tray::notify(message).map_err(|e| e.to_string())).await {
+        let mut rt = app.state::<Shared>().inner().runtime.lock().await;
+        let prefs = rt.prefs.clone();
+        rt.files.log("WARNING",&format!("Bildirim gösterilemedi: {e}"),&prefs);
+    }
+}
+
+/// Caller must hold `Shared::ops`. Cancels a pending automatic restart.
+async fn start_op(app: &AppHandle, launch_discord: bool) -> Result<(),Failure> {
     let state = app.state::<Shared>();
     let (resources, log_file, prefs) = {
         let mut rt = state.runtime.lock().await;
+        rt.restart.cancel();
         if rt.child.is_some() { return Ok(()); }
         rt.error.clear();
         rt.warning.clear();
@@ -175,14 +212,14 @@ async fn start_op(app: &AppHandle, launch_discord: bool) -> Action {
     };
     let result = async {
         if sdpi_check::sdpi_engine_running() {
-            return Err(engine::engine_exit_message(3, true));
+            return Err(Failure::Exited(Exit::SDPI_RUNNING));
         }
         settings::validate_profiles(&prefs)?;
         // On any error the engine is dropped here, closing its job handle (kills the process).
         let child = Engine::spawn(&resources,&log_file?,&prefs)?;
         child.ready().await?;
         child.configure(&prefs).await?;
-        Ok::<Engine,String>(child)
+        Ok::<Engine,Failure>(child)
     }.await;
     {
         let mut rt = state.runtime.lock().await;
@@ -193,11 +230,15 @@ async fn start_op(app: &AppHandle, launch_discord: bool) -> Action {
                 rt.transition(app,Phase::Running);
             }
             Err(e) => {
-                rt.error = e.clone();
+                rt.error = e.to_string();
                 rt.transition(app,Phase::Error);
                 return Err(e);
             }
         }
+    }
+    // Answers cached before the engine was ready may be poisoned. Best effort: never fails the start.
+    if let Err(e) = blocking(discord::flush_dns).await {
+        state.runtime.lock().await.files.log("WARNING",&e,&prefs);
     }
     if launch_discord && prefs["general"]["launch_discord_on_start"] == true && !state.quitting.load(Ordering::Acquire) {
         let launched = blocking(move || discord::detect(&prefs).and_then(|list| if list.is_empty() { discord::launch() } else { Ok(()) })).await;
@@ -210,12 +251,20 @@ async fn start_op(app: &AppHandle, launch_discord: bool) -> Action {
     Ok(())
 }
 
-/// Caller must hold `Shared::ops`.
+/// Caller must hold `Shared::ops`. Cancels a pending automatic restart.
 async fn stop_op(app: &AppHandle, apply_action: bool) -> Action {
     let state = app.state::<Shared>();
     let (child, policy, prefs) = {
         let mut rt = state.runtime.lock().await;
-        let Some(child) = rt.child.take() else { return Ok(()); };
+        let restart_pending = rt.restart.cancel();
+        let Some(child) = rt.child.take() else {
+            if restart_pending {
+                rt.bump();
+                rt.error.clear();
+                rt.transition(app,Phase::Stopped);
+            }
+            return Ok(());
+        };
         rt.bump();
         rt.transition(app,Phase::Stopping);
         let policy = rt.prefs["general"]["on_stop_discord_action"].as_str().unwrap_or("keep").to_owned();
@@ -320,6 +369,25 @@ async fn fallback(app: &AppHandle, generation: u64) {
     rt.publish(app);
 }
 
+/// Runs a due automatic restart. Only called from the poll loop, so restarts never overlap.
+/// Skipped (and retried on the next tick) while a user operation holds `ops`.
+async fn auto_restart(app: &AppHandle) {
+    let state = app.state::<Shared>();
+    let Ok(ops) = state.ops.try_lock() else { return; };
+    if state.quitting.load(Ordering::Acquire) { return; }
+    {
+        let mut guard = state.runtime.lock().await;
+        let rt = &mut *guard;
+        if rt.child.is_some() || rt.phase != Phase::Error || !rt.restart.take_due(Instant::now()) { return; }
+        rt.files.log("INFO","Motor otomatik olarak yeniden başlatılıyor.",&rt.prefs);
+    }
+    // An automatic restart is not an app start: never re-run launch_discord_on_start.
+    let Err(failure) = start_op(app,false).await else { return; };
+    let message = state.runtime.lock().await.engine_lost(app,&failure);
+    drop(ops);
+    if let Some(message) = message { toast(app,message).await; }
+}
+
 /// Local Discord detection when no engine status is available.
 async fn detect_local(app: &AppHandle) {
     let state = app.state::<Shared>();
@@ -347,6 +415,7 @@ async fn detect_local(app: &AppHandle) {
 /// One status poll. The runtime lock is only held for snapshots and applying results.
 async fn poll(app: &AppHandle) {
     let state = app.state::<Shared>();
+    let mut lost = None;
     let probe = {
         let mut guard = state.runtime.lock().await;
         let rt = &mut *guard;
@@ -358,8 +427,7 @@ async fn poll(app: &AppHandle) {
                 rt.status = json!({});
                 rt.ping = None;
                 rt.strategy = None;
-                rt.error = exit;
-                rt.transition(app,Phase::Error);
+                lost = rt.engine_lost(app,&Failure::Exited(exit));
                 None
             }
             Some(Err(e)) => { rt.error = e; rt.publish(app); return; }
@@ -370,12 +438,14 @@ async fn poll(app: &AppHandle) {
             _ => None,
         }
     };
+    if let Some(message) = lost { toast(app,message).await; }
     if let Some((generation, pipe, measure)) = probe {
         let live = pipe.request(json!({"cmd":"get_status"})).await;
         let measured = if live.is_ok() && measure { Some(ping::measure().await) } else { None };
         let mut guard = state.runtime.lock().await;
         let rt = &mut *guard;
         if rt.generation != generation || rt.phase != Phase::Running || rt.child.is_none() { return; }
+        rt.restart.observe(live.is_ok());
         match live {
             Ok(live) => {
                 rt.error.clear();
@@ -422,10 +492,13 @@ async fn lifecycle(app: AppHandle, start: Option<bool>) -> Action {
     if state.quitting.load(Ordering::Acquire) { return Ok(()); }
     let start = {
         let rt = state.runtime.lock().await;
-        if start.is_none() && previous["engine_state"] != json!(rt.phase) { return Ok(()); }
-        start.unwrap_or(rt.child.is_none())
+        if start.is_none() && previous["engine_state"] != json!(rt.phase) {
+            // The engine was lost while the user was stopping it: honor the stop, do not restart.
+            if previous["engine_state"] != json!(Phase::Running) || !rt.restart.pending() { return Ok(()); }
+            false
+        } else { start.unwrap_or(rt.child.is_none()) }
     };
-    if start { start_op(&app,true).await } else { stop_op(&app,true).await }
+    if start { start_op(&app,true).await.map_err(String::from) } else { stop_op(&app,true).await }
 }
 #[tauri::command]
 async fn start_engine(app: AppHandle) -> Action { lifecycle(app,Some(true)).await }
@@ -502,7 +575,7 @@ pub fn run() {
             files.log("INFO","sbypass başlatıldı.",&prefs);
             let runtime = Runtime { files,resources:app.path().resource_dir()?,prefs,phase:Phase::Stopped,child:None,
                 status:json!({}),error:String::new(),warning,ping:None,polls:0,revision:0,generation:0,
-                fallback:Fallback::default(),strategy:None };
+                fallback:Fallback::default(),strategy:None,restart:Restart::default() };
             app.manage(Shared {latest:RwLock::new(runtime.snapshot()),runtime:Mutex::new(runtime),ops:Mutex::new(()),
                 loaded:false.into(),hide_notified:false.into(),quitting:false.into(),finished:false.into()});
             tray::install(app.handle())?;
@@ -516,6 +589,7 @@ pub fn run() {
                     let state = app.state::<Shared>();
                     if state.finished.load(Ordering::Acquire) { break; }
                     if state.quitting.load(Ordering::Acquire) { continue; }
+                    auto_restart(&app).await;
                     poll(&app).await;
                 }
             });
@@ -527,7 +601,7 @@ pub fn run() {
                 let app = window.app_handle();
                 if get_state(app.clone())["settings"]["general"]["minimize_to_tray"] == true {
                     if window.hide().is_ok() && !app.state::<Shared>().hide_notified.swap(true, Ordering::AcqRel) {
-                        let _ = tray::first_hide_notification();
+                        let _ = tray::notify("sbypass sistem tepsisinde çalışmaya devam ediyor.");
                     }
                 } else { begin_quit(app); }
             }

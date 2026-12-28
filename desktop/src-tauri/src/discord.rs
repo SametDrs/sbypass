@@ -183,8 +183,14 @@ fn terminate(settings: &Value, only_network: bool) -> io::Result<()> {
 
 pub fn close(settings: &Value) -> Result<(),String> { terminate(settings,false).map_err(|e|e.to_string()) }
 
+/// Blocking: waits up to 3 s for ipconfig.exe.
+pub fn flush_dns() -> Result<(),String> {
+    system_tool("ipconfig.exe").and_then(|mut cmd|run_hidden(cmd.arg("/flushdns"),Duration::from_secs(3)))
+        .map_err(|e|format!("DNS önbelleği temizlenemedi: {e}"))
+}
+
 pub fn repair(settings: &Value) -> Result<(),String> {
-    let flushed = system_tool("ipconfig.exe").and_then(|mut cmd|run_hidden(cmd.arg("/flushdns"),Duration::from_secs(3)));
+    let flushed = flush_dns();
     terminate(settings,true).map_err(|e|format!("Discord ağ hizmeti yenilenemedi: {e}"))?;
-    flushed.map_err(|e|format!("DNS önbelleği temizlenemedi: {e}"))
+    flushed
 }
