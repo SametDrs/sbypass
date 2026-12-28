@@ -25,6 +25,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -97,6 +98,18 @@ DWORD best_interface(int family) noexcept {
     return GetBestInterfaceEx(reinterpret_cast<sockaddr*>(&target), &index) == NO_ERROR ? index : 0;
 }
 
+// Whether `value` of a registry key names a DNS server. True if it cannot be read, so that
+// doubt never leads to learning.
+bool names_server(HKEY key, const wchar_t* value) noexcept {
+    wchar_t text[512]{};
+    DWORD size = sizeof(text);
+    const LSTATUS status = RegGetValueW(key, nullptr, value, RRF_RT_REG_SZ, nullptr, text, &size);
+    if (status != ERROR_SUCCESS) {
+        return status != ERROR_FILE_NOT_FOUND;
+    }
+    return std::wstring_view(text).find_first_not_of(L" ,;\t") != std::wstring_view::npos;
+}
+
 std::string format_address(const std::optional<BlockAddress>& address) {
     char text[INET6_ADDRSTRLEN]{};
     if (!address || !InetNtopA(address->size == 16 ? AF_INET6 : AF_INET, address->bytes.data(),
@@ -108,10 +121,42 @@ std::string format_address(const std::optional<BlockAddress>& address) {
 
 } // namespace
 
+bool has_manual_dns(HKEY__* machine, std::string_view adapter_name) {
+    const std::wstring guid(adapter_name.begin(), adapter_name.end());
+    for (const bool ipv6 : {false, true}) {
+        const std::wstring path = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") +
+                                  (ipv6 ? L"Tcpip6" : L"Tcpip") + L"\\Parameters\\Interfaces\\" + guid;
+        HKEY key = nullptr;
+        const LSTATUS status = RegOpenKeyExW(machine, path.c_str(), 0, KEY_QUERY_VALUE, &key);
+        if (status != ERROR_SUCCESS) {
+            if (ipv6 && status == ERROR_FILE_NOT_FOUND) {
+                continue;
+            }
+            return true;
+        }
+        const bool manual = names_server(key, L"NameServer") || names_server(key, L"ProfileNameServer");
+        RegCloseKey(key);
+        if (manual) {
+            return true;
+        }
+    }
+    HKEY policy = nullptr;
+    const LSTATUS status = RegOpenKeyExW(
+        machine, L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient", 0,
+        KEY_QUERY_VALUE, &policy);
+    if (status != ERROR_SUCCESS) {
+        return status != ERROR_FILE_NOT_FOUND;
+    }
+    const bool manual = names_server(policy, L"NameServer");
+    RegCloseKey(policy);
+    return manual;
+}
+
 // What identifies the current connection, and the DNS servers that Windows uses on it.
 struct DnsBlockProber::Network {
     std::string id;
     std::vector<SOCKADDR_INET> servers;
+    bool manual_dns{false};
 
     static Network read();
 };
@@ -148,6 +193,7 @@ DnsBlockProber::Network DnsBlockProber::Network::read() {
             parts.emplace_back(reinterpret_cast<const char*>(&adapter->NetworkGuid),
                                sizeof(adapter->NetworkGuid));
             parts.push_back(address_id('h', adapter->Dhcpv4Server));
+            network.manual_dns = network.manual_dns || has_manual_dns(HKEY_LOCAL_MACHINE, adapter->AdapterName);
             for (const auto* it = adapter->FirstGatewayAddress; it; it = it->Next) {
                 parts.push_back(address_id('g', it->Address));
             }
@@ -176,6 +222,7 @@ DnsBlockProber::Network DnsBlockProber::Network::read() {
             }
         }
     }
+    parts.push_back(network.manual_dns ? "manual" : "automatic");
     // Windows does not promise an order, and the same connection can serve both families.
     std::ranges::sort(parts);
     const auto duplicates = std::ranges::unique(parts);
@@ -230,9 +277,9 @@ private:
     bool ready_{false};
 };
 
-DnsBlockProber::DnsBlockProber(DnsBlockLearner& learner, EngineLog& log, IsActive is_active,
-                               AskDoh ask_doh)
-    : learner_(learner), log_(log), is_active_(std::move(is_active)), ask_doh_(std::move(ask_doh)) {}
+DnsBlockProber::DnsBlockProber(DnsBlockLearner& learner, EngineLog& log,
+                               ProfileSet enabled_profiles, IsActive is_active, AskDoh ask_doh)
+    : learner_(learner), log_(log), enabled_profiles_(enabled_profiles), is_active_(std::move(is_active)), ask_doh_(std::move(ask_doh)) {}
 
 DnsBlockProber::~DnsBlockProber() {
     stop();
@@ -327,6 +374,9 @@ void DnsBlockProber::watch() {
         if (is_active_() && learner_.round_due(last_read)) {
             if (network.servers.empty()) {
                 learner_.postpone(LearnResult::NoNetwork, last_read);
+            } else if (network.manual_dns) {
+                // A family, school or company filter answers just like a blocking provider.
+                learner_.postpone(LearnResult::ManualDns, last_read);
             } else {
                 run_round(network);
                 last_read = Clock::now();
@@ -343,7 +393,7 @@ void DnsBlockProber::run_round(Network& network) {
         decision = probe(network);
         current = Network::read();
     } catch (const std::exception&) {
-        learner_.finish_round(token, RoundDecision{LearnResult::Aborted, {}}, Clock::now());
+        learner_.finish_round(token, RoundDecision{LearnResult::Aborted}, Clock::now());
         return;
     }
     const auto now = Clock::now();
@@ -362,7 +412,7 @@ void DnsBlockProber::run_round(Network& network) {
 }
 
 RoundDecision DnsBlockProber::probe(const Network& network) {
-    RoundDecision aborted{LearnResult::Aborted, {}};
+    RoundDecision aborted{LearnResult::Aborted};
     const auto interrupted = [&] {
         if (interface_changed_.exchange(false, std::memory_order_acq_rel) &&
             Network::read().id != network.id) {
@@ -377,9 +427,18 @@ RoundDecision DnsBlockProber::probe(const Network& network) {
     const SOCKADDR_INET* server = nullptr; // The first to reply serves the whole round.
     unsigned doh_answers = 0;
     unsigned doh_failures = 0;
-    for (const ProbeName& name : block_probe_names()) {
+    unsigned unanswered = 0;
+    const auto plan = plan_round(enabled_profiles_, std::random_device{}());
+    for (const ProbeName& name : plan) {
+        if (&name == &plan.back() &&
+            evaluate_round(samples).result != LearnResult::InsufficientEvidence) {
+            break; // The others were enough.
+        }
         ProbeSample sample{.role = name.role, .system = {}, .doh = {}};
         if (name.role == ProbeRole::Blocked) {
+            if (doh_failures >= 2 && doh_answers == 0) {
+                continue; // DoH is unavailable, but the rest can still reveal a captive portal.
+            }
             for (std::size_t family = 0; family < std::size(kFamilyTypes); ++family) {
                 if (interrupted()) {
                     return aborted;
@@ -390,9 +449,7 @@ RoundDecision DnsBlockProber::probe(const Network& network) {
                 }
             }
             if (sample.doh[0].kind != ReplyKind::Addresses) {
-                if (++doh_failures >= 2 && doh_answers == 0) {
-                    break;
-                }
+                ++doh_failures;
                 continue;
             }
             ++doh_answers;
@@ -416,7 +473,11 @@ RoundDecision DnsBlockProber::probe(const Network& network) {
                 }
             }
             if (!server) {
-                return RoundDecision{LearnResult::NoReply, {}};
+                // The provider may drop queries for a blocked name, so try another one.
+                if (++unanswered >= 2) {
+                    return RoundDecision{LearnResult::NoReply};
+                }
+                break;
             }
         }
         samples.push_back(std::move(sample));

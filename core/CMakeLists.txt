@@ -30,6 +30,7 @@ add_library(sdpi_core STATIC
     native/dns_answer.cpp
     native/dns_block_learner.cpp
     native/dns_block_prober.cpp
+    native/doh_client.cpp
     native/engine_log.cpp
     native/windivert_manager.cpp
     native/ipc_server.cpp

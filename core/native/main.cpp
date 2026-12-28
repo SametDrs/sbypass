@@ -110,7 +110,9 @@ void print_usage() {
         << "        --custom-hash <yol> <sha256>    Kullanici uygulamasi (imzasiz), en cok 16 uygulama\n"
         << "                                        Yalnizca Discord ve Roblox alan adlarina uygulanir\n"
         << "        --no-ipv6                            IPv6 kapsamini kapat\n"
-        << "        --no-dns-fix                         Discord alan adlari icin DNS duzeltmesini kapat\n";
+        << "        --no-dns-fix                         Discord alan adlari icin DNS duzeltmesini kapat\n"
+        << "        --dns-learning                       Bilinmeyen engel sayfasi adreslerini ogren (varsayilan: kapali)\n"
+        << "                                             Bilerek secilen DNS filtrelerini de asabilir\n";
 }
 
 void print_processes_and_flows(
@@ -209,6 +211,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
 
     discorddpi::DpiEngineConfig dpi_cfg{};
     bool dns_fix = true;
+    bool dns_learning = false;
     dpi_cfg.tcp.enabled = true;
     dpi_cfg.tcp.target_ports = {443, 2053, 2083, 2087, 2096, 8443};
     dpi_cfg.tcp.split_mode = discorddpi::TcpSplitMode::RecordAndSni;
@@ -297,6 +300,8 @@ int wmain(int argc, wchar_t* wide_argv[]) {
             enable_ipv6 = false;
         } else if (arg == "--no-dns-fix") {
             dns_fix = false;
+        } else if (arg == "--dns-learning") {
+            dns_learning = true;
         } else if (arg == "--reset-discord-on-stop") {
             cli_reset_discord_on_stop = true;
         } else if (arg == "--no-reset-discord-on-stop") {

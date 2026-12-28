@@ -1,11 +1,15 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include "windivert.h"
 
 #include "sdpi/dns_answer.hpp"
 #include "sdpi/dns_block_learner.hpp"
+#include "sdpi/dns_block_prober.hpp"
 #include "sdpi/dns_fixer.hpp"
+#include "sdpi/doh_client.hpp"
 #include "sdpi/engine_log.hpp"
 #include "sdpi/target_profiles.hpp"
 #include "sdpi/types.hpp"
@@ -13,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <future>
 #include <initializer_list>
 #include <mutex>
@@ -20,6 +25,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -110,6 +116,42 @@ void test_probe_names() {
     CHECK(roles[static_cast<std::size_t>(ProbeRole::Control)] == 2);
     CHECK(roles[static_cast<std::size_t>(ProbeRole::Missing)] == 1);
     CHECK(in_lists == 2);
+}
+
+void test_round_plan() {
+    constexpr auto discord = "\7discord\3com\0"sv;
+    constexpr auto roblox = "\3www\6roblox\3com\0"sv;
+    const auto spares = [](ProfileSet profiles) {
+        std::set<std::string_view> names;
+        std::set<std::string_view> first;
+        for (uint32_t seed = 0; seed < 300; ++seed) {
+            const auto plan = plan_round(profiles, seed);
+            std::set<std::string_view> all;
+            for (const ProbeName& name : plan) {
+                all.insert(name.wire_name);
+            }
+            CHECK(plan.size() == block_probe_names().size() && all.size() == plan.size());
+            CHECK(plan.back().role == ProbeRole::Blocked); // The controls are always asked for.
+            names.insert(plan.back().wire_name);
+            first.insert(plan.front().wire_name);
+        }
+        CHECK(first.size() >= 6); // The order is random.
+        return names;
+    };
+    CHECK(spares(profile_bit(Profile::Discord)) == std::set{roblox});
+    CHECK(spares(profile_bit(Profile::Roblox)) == std::set{discord});
+    CHECK(spares(0) == (std::set{discord, roblox}));
+    CHECK(spares(kAllProfiles).size() == 4);
+    CHECK(spares(profile_bit(Profile::Custom)).size() == 4); // Stands for both lists.
+}
+
+void test_three_names_are_enough() {
+    for (const Sample spare : kTargets) {
+        auto samples = blocking_round();
+        samples.erase(samples.begin() + spare);
+        CHECK(evaluate_round(samples).addresses[kV4] == kBlock4);
+        CHECK(evaluate_round(samples).addresses[kV6] == kBlock6);
+    }
 }
 
 void test_address_classes() {
@@ -375,7 +417,7 @@ void test_unblocked_connection() {
 }
 
 RoundDecision found(std::optional<BlockAddress> address4, std::optional<BlockAddress> address6 = {}) {
-    return {LearnResult::Candidate, {address4, address6}};
+    return {LearnResult::Candidate, {address4, address6}, {}};
 }
 
 // Runs the next planned round and returns the time at which it ended.
@@ -524,24 +566,33 @@ void test_network_change() {
     CHECK(learner.next_round() == now + 1s + Learner::kSettleDelay);
 }
 
+constexpr auto kSite = "\7example\3org\0"sv;
+constexpr auto kProbeSite = "\7discord\3com\0"sv;
+
 void test_doh_has_the_last_word() {
     Learner learner;
     auto now = learn(learner);
     const std::vector<BlockAddress> real{v4(128, 116, 21, 3), v4(128, 116, 21, 4)};
     const std::vector<BlockAddress> same{v4(128, 116, 21, 3), kBlock4};
-    CHECK(learner.may_replace(kBlock4, real, now));
-    CHECK(learner.may_replace(kBlock6, {}, now)); // The name has no AAAA record.
-    CHECK(!learner.may_replace(kOther4, real, now)); // Not learned.
-    CHECK(!learner.may_replace(kBlock4, real, now + Learner::kLifetime));
+    CHECK(learner.may_replace(kSite, kBlock4, real, now));
+    CHECK(learner.may_replace(kSite, kBlock6, {}, now)); // The name has no AAAA record.
+    CHECK(!learner.may_replace(kSite, kOther4, real, now)); // Not learned.
+    CHECK(!learner.may_replace(kSite, kBlock4, real, now + Learner::kLifetime));
 
-    // A probe is running while DoH returns the address for some real site.
+    // Anyone can point a name of their own at the block page. That affects only this name.
+    CHECK(!learner.may_replace(kSite, kBlock4, same, now));
+    CHECK(learner.learned(AddressFamily::V4, now) == kBlock4);
+    CHECK(learner.status(now).last_result == LearnResult::Learned);
+    CHECK(learner.may_replace("\5other\3org\0"sv, kBlock4, real, now));
+
+    // A probe is running while DoH returns the address for a probe name.
     const auto start = learner.next_round();
     const auto token = learner.begin_round(start);
-    CHECK(!learner.may_replace(kBlock4, same, start));
+    CHECK(!learner.may_replace(kProbeSite, kBlock4, same, start));
     CHECK(!learner.learned(AddressFamily::V4, start));
     CHECK(learner.learned(AddressFamily::V6, start) == kBlock6);
     CHECK(learner.status(start).last_result == LearnResult::Rejected);
-    CHECK(!learner.may_replace(kBlock4, real, start)); // Replies that were still queued.
+    CHECK(!learner.may_replace(kSite, kBlock4, real, start)); // Replies that were still queued.
     learner.finish_round(token, found(kBlock4), start + 1s);
     CHECK(!learner.learned(AddressFamily::V4, start + 1s));
 
@@ -560,11 +611,38 @@ void test_doh_has_the_last_word() {
     CHECK(learner.learned(AddressFamily::V4, now) == kBlock4);
 
     // Another network has its own block page.
-    CHECK(!learner.may_replace(kBlock4, same, now));
+    CHECK(!learner.may_replace(kProbeSite, kBlock4, same, now));
     learner.network_changed(now);
     run_round(learner, found(kBlock4));
     now = run_round(learner, found(kBlock4));
     CHECK(learner.learned(AddressFamily::V4, now) == kBlock4);
+}
+
+void test_probe_disproves_learned_address() {
+    // Every address that DoH gives for a probe name is reported, whatever the result.
+    auto samples = blocking_round();
+    samples[kWattpad].doh[kV4] = reply({kBlock4});
+    samples.erase(samples.begin()); // Too little evidence for anything else.
+    samples[0].system = {};
+    const auto decision = evaluate_round(samples);
+    CHECK(decision.result == LearnResult::InsufficientEvidence);
+    CHECK(std::ranges::count(decision.real, kBlock4) == 1);
+    CHECK(std::ranges::count(decision.real, v4(128, 116, 21, 3)) == 1);
+
+    Learner learner;
+    learn(learner);
+    auto now = run_round(learner, decision);
+    CHECK(!learner.learned(AddressFamily::V4, now));
+    CHECK(learner.learned(AddressFamily::V6, now) == kBlock6);
+    CHECK(learner.status(now).last_result == LearnResult::Rejected);
+    run_round(learner, found(kBlock4));
+    now = run_round(learner, found(kBlock4));
+    CHECK(!learner.learned(AddressFamily::V4, now)); // Cooldown.
+
+    // Without a match nothing is dropped.
+    learn(learner);
+    now = run_round(learner, {LearnResult::InsufficientEvidence, {}, {kOther4}});
+    CHECK(learner.status(now).learned == 2);
 }
 
 void test_rate_limit() {
@@ -591,6 +669,13 @@ void test_rate_limit() {
     learner.postpone(LearnResult::NoNetwork, now);
     CHECK(learner.status(now).last_result == LearnResult::NoNetwork);
     CHECK(learner.next_round() == now + Learner::kFirstRetry);
+
+    // Neither is leaving a connection with DNS servers of the user's choice alone.
+    learner.restart(now);
+    learner.postpone(LearnResult::ManualDns, now);
+    CHECK(learner.status(now).state == LearnState::Idle);
+    CHECK(std::string_view(to_string(learner.status(now).last_result)) == "manual_dns");
+    check_nothing_learned(learner, now);
 
     // The hourly limit holds while the network keeps changing, and across restarts.
     std::vector<Learner::TimePoint> rounds;
@@ -628,8 +713,6 @@ Message dns_reply(std::string_view wire_name, uint16_t type, uint8_t rcode,
     }
     return message;
 }
-
-constexpr auto kSite = "\7example\3org\0"sv;
 
 void test_system_replies() {
     using namespace dns_wire;
@@ -692,8 +775,8 @@ Message datagram(const Message& dns) {
 // A fixer with a learned address, a fake DoH and a recorder instead of the driver. The
 // prober waits longer than any of these tests before its first round.
 struct FixerHarness {
-    explicit FixerHarness(DnsFixer::Lookup lookup)
-        : fixer(true, log, profile_bit(Profile::Discord), std::move(lookup)) {
+    explicit FixerHarness(DnsFixerOptions::Lookup lookup, bool learning = true)
+        : fixer(true, log, profile_bit(Profile::Discord), {learning, std::move(lookup)}) {
         fixer.start([this](const uint8_t* bytes, uint32_t size, const void*) {
             std::lock_guard lock(mutex);
             sent.emplace_back(bytes, bytes + size);
@@ -782,7 +865,7 @@ void test_learned_reply_is_replaced() {
 void test_learned_reply_falls_back_to_the_original() {
     const auto original = datagram(dns_reply(kSite, dns_wire::kTypeA, 0, {kBlock4}));
 
-    // DoH returns the same address: deliver the reply and forget the address.
+    // DoH returns the same address: deliver the reply, but still replace it for other names.
     {
         FixerHarness harness([](std::string_view, uint16_t) {
             return std::optional(answer_set({v4(93, 184, 1, 1), kBlock4}));
@@ -791,6 +874,14 @@ void test_learned_reply_falls_back_to_the_original() {
         CHECK(harness.stats().dns_learned_addresses == 2);
         CHECK(harness.handle(original));
         CHECK(harness.wait_for(1) == std::vector<Message>{original});
+        CHECK(harness.learned() == 2);
+        CHECK(harness.handle(original));
+        CHECK(harness.wait_for(2) == (std::vector<Message>{original, original}));
+
+        // For a probe name it shows that the address was learned wrongly.
+        const auto probe = datagram(dns_reply(kProbeSite, dns_wire::kTypeA, 0, {kBlock4}));
+        CHECK(harness.handle(probe));
+        CHECK(harness.wait_for(3) == (std::vector<Message>{original, original, probe}));
         CHECK(harness.learned() == 1);
         CHECK(std::string_view(harness.stats().dns_learning_result) == "rejected");
         CHECK(!harness.handle(original)); // The caller delivers it at once now.
@@ -819,21 +910,22 @@ void test_learned_reply_falls_back_to_the_original() {
     }
     // Stopping delivers the reply in progress and everything queued behind it.
     {
-        std::promise<void> entered;
         std::promise<void> release;
         auto released = release.get_future().share();
         std::atomic<int> lookups{0};
         FixerHarness harness([&](std::string_view, uint16_t) {
-            if (lookups++ == 0) {
-                entered.set_value();
-            }
+            ++lookups;
             released.wait();
             return std::optional(answer_set({v4(93, 184, 1, 1)}));
         });
         CHECK(harness.handle(original));
-        entered.get_future().wait();
         CHECK(harness.handle(original));
         CHECK(harness.handle(datagram(dns_reply(kSite, dns_wire::kTypeA, 0, {v4(195, 175, 254, 2)}))));
+        // The built-in address has a worker of its own; the second learned one has to wait.
+        const auto deadline = Learner::Clock::now() + 5s;
+        while (lookups < 2 && Learner::Clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
         std::thread stopper([&] { harness.fixer.stop(); });
         // stop() marks the fixer as inactive before it waits for the worker.
         while (std::string_view(harness.stats().dns_learning_state) != "disabled") {
@@ -841,11 +933,167 @@ void test_learned_reply_falls_back_to_the_original() {
         }
         release.set_value();
         stopper.join();
-        CHECK(lookups == 1);
+        CHECK(lookups == 2);
         CHECK(harness.sent == (std::vector<Message>{original, original}));
         CHECK(harness.stats().dns_poison_dropped == 1); // The built-in address is never delivered.
         CHECK(harness.stats().dns_poison_replaced == 0);
     }
+}
+
+// Slow lookups for learned addresses must not cost a reply with a built-in address.
+void test_built_in_replies_do_not_wait() {
+    constexpr auto other = "\5other\3org\0"sv;
+    const auto learned = datagram(dns_reply(kSite, dns_wire::kTypeA, 0, {kBlock4}));
+    const auto built_in = datagram(dns_reply(other, dns_wire::kTypeA, 0, {v4(195, 175, 254, 2)}));
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    FixerHarness harness([&](std::string_view name, uint16_t) {
+        if (name == kSite) {
+            released.wait();
+            return std::optional<dns_wire::AnswerSet>{};
+        }
+        return std::optional(answer_set({v4(93, 184, 1, 1)}));
+    });
+    std::size_t held = 0;
+    while (held < 1000 && harness.handle(learned)) {
+        ++held;
+    }
+    CHECK(held >= 32 && held <= 33); // Then the caller delivers the original at once.
+    CHECK(harness.handle(built_in));
+    const auto sent = harness.wait_for(1);
+    const auto expected = dns_reply(other, dns_wire::kTypeA, 0, {v4(93, 184, 1, 1)});
+    CHECK(sent.size() == 1 && sent[0].size() == 28 + expected.size() &&
+          std::equal(expected.begin(), expected.end(), sent[0].begin() + 28));
+    release.set_value();
+    CHECK(harness.wait_for(1 + held).size() == 1 + held);
+    CHECK(harness.stats().dns_poison_dropped == 0);
+}
+
+void test_learning_is_opt_in() {
+    CHECK(!DnsFixerOptions{}.learning);
+    std::atomic<int> lookups{0};
+    FixerHarness harness([&](std::string_view, uint16_t) {
+        ++lookups;
+        return std::optional(answer_set({v4(93, 184, 1, 1)}));
+    }, false);
+    // Not even an address that is already known is replaced.
+    CHECK(!harness.handle(datagram(dns_reply(kSite, dns_wire::kTypeA, 0, {kBlock4}))));
+    CHECK(!harness.handle(datagram(dns_reply(kSite, dns_wire::kTypeAAAA, 0, {kBlock6}))));
+    CHECK(std::string_view(harness.stats().dns_learning_state) == "disabled");
+    CHECK(lookups == 0);
+
+    // Built-in addresses are.
+    CHECK(harness.handle(datagram(dns_reply(kSite, dns_wire::kTypeA, 0, {v4(195, 175, 254, 2)}))));
+    CHECK(harness.wait_for(1).size() == 1);
+    CHECK(harness.stats().dns_poison_replaced == 1 && lookups == 1);
+
+    // Without the option no round is ever planned, so no probe is sent.
+    EngineLog log{std::filesystem::path{}};
+    for (const bool learning : {false, true}) {
+        DnsFixer fixer(true, log, profile_bit(Profile::Discord), {.learning = learning});
+        fixer.start([](const uint8_t*, uint32_t, const void*) { return true; });
+        CHECK(fixer.block_learner().round_due(Learner::Clock::now() + 1h) == learning);
+    }
+}
+
+// Reads from a private registry file, not from the settings of this computer.
+void test_manual_dns_detection() {
+    const auto directory = std::filesystem::temp_directory_path() /
+                           ("sbypass-dns-test-" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directory(directory);
+    HKEY machine = nullptr;
+    CHECK(RegLoadAppKeyW((directory / "hive").c_str(), &machine, KEY_ALL_ACCESS,
+                         REG_PROCESS_APPKEY, 0) == ERROR_SUCCESS);
+    if (machine) {
+        const std::wstring services = L"SYSTEM\\CurrentControlSet\\Services\\";
+        const std::wstring v4_key = services + L"Tcpip\\Parameters\\Interfaces\\{1}";
+        const std::wstring v6_key = services + L"Tcpip6\\Parameters\\Interfaces\\{1}";
+        const std::wstring policy = L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient";
+        const auto set = [&](const std::wstring& key, const wchar_t* name, std::wstring_view text,
+                             DWORD type = REG_SZ) {
+            const std::wstring value(text);
+            CHECK(RegSetKeyValueW(machine, key.c_str(), name, type, value.c_str(),
+                                  static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+        };
+        CHECK(has_manual_dns(machine, "{1}")); // Unknown adapter.
+        set(v4_key, L"DhcpNameServer", L"192.168.1.1");
+        CHECK(!has_manual_dns(machine, "{1}"));
+        set(v4_key, L"NameServer", L"");
+        set(v6_key, L"NameServer", L" ");
+        set(policy, L"NameServer", L"");
+        CHECK(!has_manual_dns(machine, "{1}"));
+        for (const auto& key : {v4_key, v6_key, policy}) {
+            set(key, L"NameServer", L"1.1.1.3,1.0.0.3");
+            CHECK(has_manual_dns(machine, "{1}"));
+            set(key, L"NameServer", std::wstring(2000, L'1'));
+            CHECK(has_manual_dns(machine, "{1}")); // Too long to read.
+            set(key, L"NameServer", L"", REG_BINARY);
+            CHECK(has_manual_dns(machine, "{1}")); // Not a string.
+            set(key, L"NameServer", L"");
+            CHECK(!has_manual_dns(machine, "{1}"));
+        }
+        set(v4_key, L"ProfileNameServer", L"9.9.9.9"); // Set for one Wi-Fi network only.
+        CHECK(has_manual_dns(machine, "{1}"));
+        RegCloseKey(machine);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+}
+
+// The server accepts connections, but never answers the TLS handshake.
+void test_doh_lookup_is_cancelled_promptly() {
+    WSADATA winsock{};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+    const SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int size = sizeof(local);
+    CHECK(::bind(listener, reinterpret_cast<const sockaddr*>(&local), size) == 0);
+    CHECK(::listen(listener, 8) == 0);
+    CHECK(::getsockname(listener, reinterpret_cast<sockaddr*>(&local), &size) == 0);
+
+    EngineLog log{std::filesystem::path{}};
+    std::atomic<bool> cancelled{false};
+    std::atomic<int64_t> finished{0};
+    const auto milliseconds = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            Learner::Clock::now().time_since_epoch()).count();
+    };
+    SOCKET client = INVALID_SOCKET;
+    {
+        DohClient doh(log, [&] { return cancelled.load(); }, {"127.0.0.1", "127.0.0.1", "127.0.0.1"},
+                      ntohs(local.sin_port));
+        std::thread worker([&] {
+            CHECK(!doh.lookup(kSite, dns_wire::kTypeA, Learner::Clock::now() + 30s));
+            finished = milliseconds();
+        });
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(listener, &readable);
+        const timeval limit{5, 0};
+        const bool connected = ::select(0, &readable, nullptr, nullptr, &limit) == 1;
+        CHECK(connected);
+        if (connected) {
+            client = ::accept(listener, nullptr, nullptr);
+        }
+        std::this_thread::sleep_for(100ms);
+        CHECK(finished == 0); // Still waiting for the handshake.
+        const auto stopped = milliseconds();
+        cancelled = true;
+        worker.join();
+        CHECK(finished - stopped < 700); // Much less than the network timeout.
+        CHECK(!doh.lookup(kSite, dns_wire::kTypeA, Learner::Clock::now() + 30s));
+
+        // The deadline ends a lookup in the same way.
+        cancelled = false;
+        const auto started = milliseconds();
+        CHECK(!doh.lookup(kSite, dns_wire::kTypeA, Learner::Clock::now() + 200ms));
+        CHECK(milliseconds() - started < 900);
+    }
+    ::closesocket(client);
+    ::closesocket(listener);
+    WSACleanup();
 }
 
 void test_unrelated_replies_are_untouched() {
@@ -872,6 +1120,8 @@ struct Registrar {
     Registrar() {
         using sbypass_test::register_test;
         register_test("probe_names", &test_probe_names);
+        register_test("round_plan", &test_round_plan);
+        register_test("three_names_are_enough", &test_three_names_are_enough);
         register_test("address_classes", &test_address_classes);
         register_test("block_page_is_found", &test_block_page_is_found);
         register_test("built_in_address_is_not_learned", &test_built_in_address_is_not_learned);
@@ -886,11 +1136,16 @@ struct Registrar {
         register_test("expiry_and_reverification", &test_expiry_and_reverification);
         register_test("network_change", &test_network_change);
         register_test("doh_has_the_last_word", &test_doh_has_the_last_word);
+        register_test("probe_disproves_learned_address", &test_probe_disproves_learned_address);
         register_test("rate_limit", &test_rate_limit);
         register_test("system_replies", &test_system_replies);
         register_test("learned_reply_is_replaced", &test_learned_reply_is_replaced);
         register_test("learned_reply_falls_back_to_the_original",
                       &test_learned_reply_falls_back_to_the_original);
+        register_test("built_in_replies_do_not_wait", &test_built_in_replies_do_not_wait);
+        register_test("learning_is_opt_in", &test_learning_is_opt_in);
+        register_test("manual_dns_detection", &test_manual_dns_detection);
+        register_test("doh_lookup_is_cancelled_promptly", &test_doh_lookup_is_cancelled_promptly);
         register_test("unrelated_replies_are_untouched", &test_unrelated_replies_are_untouched);
     }
 };

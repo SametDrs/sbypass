@@ -3,6 +3,7 @@
 #include "sdpi/dns_answer.hpp"
 
 #include <algorithm>
+#include <random>
 #include <utility>
 
 namespace discorddpi {
@@ -23,7 +24,6 @@ constexpr std::size_t kMinHosts = 2;
 // hosting networks: Discord and Pastebin use Cloudflare, Roblox its own network, Wattpad
 // Amazon CloudFront. Any three are enough, so one of them may be unblocked or go offline.
 constexpr ProbeName kProbeNames[] = {
-    // First, because they also reveal a captive portal when DoH is unavailable.
     {"\3www\12cloudflare\3com\0"sv, ProbeRole::Control},
     {"\3www\11microsoft\3com\0"sv, ProbeRole::Control},
     {"\11dns-check\7invalid\0"sv, ProbeRole::Missing},
@@ -269,6 +269,24 @@ std::span<const ProbeName> block_probe_names() noexcept {
     return kProbeNames;
 }
 
+std::vector<ProbeName> plan_round(ProfileSet enabled_profiles, uint32_t seed) {
+    std::vector<ProbeName> plan(std::begin(kProbeNames), std::end(kProbeNames));
+    std::mt19937 random(seed);
+    std::ranges::shuffle(plan, random);
+    const auto unneeded = [&](const ProbeName& name) {
+        constexpr auto listed = static_cast<ProfileSet>(
+            profile_bit(Profile::Discord) | profile_bit(Profile::Roblox));
+        return domain_in_profiles(name.wire_name, listed) &&
+               !domain_in_profiles(name.wire_name, enabled_profiles);
+    };
+    auto spare = std::ranges::find_if(plan, unneeded);
+    if (spare == plan.end()) {
+        spare = std::ranges::find(plan, ProbeRole::Blocked, &ProbeName::role);
+    }
+    std::rotate(spare, spare + 1, plan.end());
+    return plan;
+}
+
 std::optional<ProbeReply> read_system_reply(
     std::span<const uint8_t> message, std::string_view wire_name, uint16_t type, uint16_t id) {
     using namespace dns_wire;
@@ -316,6 +334,7 @@ const char* to_string(LearnResult result) noexcept {
     case LearnResult::CaptivePortal: return "captive_portal";
     case LearnResult::NoReply: return "no_reply";
     case LearnResult::NoNetwork: return "no_network";
+    case LearnResult::ManualDns: return "manual_dns";
     case LearnResult::DohUnavailable: return "doh_unavailable";
     case LearnResult::NetworkChanged: return "network_changed";
     case LearnResult::Rejected: return "rejected";
@@ -336,8 +355,10 @@ const char* to_string(LearnState state) noexcept {
     return "disabled";
 }
 
-RoundDecision evaluate_round(std::span<const ProbeSample> samples) {
-    const auto decide = [](LearnResult result) { return RoundDecision{result, {}}; };
+namespace {
+
+RoundDecision judge(std::span<const ProbeSample> samples) {
+    const auto decide = [](LearnResult result) { return RoundDecision{result}; };
 
     if (std::ranges::all_of(samples, [](const ProbeSample& sample) {
             return sample.system[kV4].kind == ReplyKind::None &&
@@ -440,6 +461,18 @@ RoundDecision evaluate_round(std::span<const ProbeSample> samples) {
     return decision;
 }
 
+} // namespace
+
+RoundDecision evaluate_round(std::span<const ProbeSample> samples) {
+    RoundDecision decision = judge(samples);
+    for (const ProbeSample& sample : samples) {
+        for (const ProbeReply& reply : sample.doh) {
+            decision.real.insert(decision.real.end(), reply.addresses.begin(), reply.addresses.end());
+        }
+    }
+    return decision;
+}
+
 void DnsBlockLearner::restart(TimePoint now) {
     std::lock_guard lock(mutex_);
     reset(LearnResult::None, now);
@@ -495,6 +528,9 @@ void DnsBlockLearner::finish_round(uint64_t token, const RoundDecision& decision
         if (disproves_learned(decision.result)) {
             slot.learned.reset();
         }
+        if (slot.learned && contains(decision.real, slot.learned->address)) {
+            reject(slot, now);
+        }
         const auto& found = decision.addresses[family];
         if (decision.result != LearnResult::Candidate || !found) {
             slot.pending.reset(); // The confirming round has to follow directly.
@@ -543,8 +579,8 @@ std::optional<BlockAddress> DnsBlockLearner::learned(AddressFamily family, TimeP
     return entry && now < entry->time ? std::optional(entry->address) : std::nullopt;
 }
 
-bool DnsBlockLearner::may_replace(
-    const BlockAddress& held, std::span<const BlockAddress> real, TimePoint now) {
+bool DnsBlockLearner::may_replace(std::string_view wire_name, const BlockAddress& held,
+                                  std::span<const BlockAddress> real, TimePoint now) {
     std::lock_guard lock(mutex_);
     Slot& slot = slots_[held.size == 16 ? kV6 : kV4];
     if (!slot.learned || slot.learned->address != held || now >= slot.learned->time) {
@@ -553,11 +589,17 @@ bool DnsBlockLearner::may_replace(
     if (std::ranges::find(real, held) == real.end()) {
         return true;
     }
-    slot.learned.reset();
-    slot.rejected = Timed{held, now + kRejectCooldown};
-    last_result_ = LearnResult::Rejected;
-    publish();
+    if (std::ranges::find(kProbeNames, wire_name, &ProbeName::wire_name) != std::end(kProbeNames)) {
+        reject(slot, now);
+        publish();
+    }
     return false;
+}
+
+void DnsBlockLearner::reject(Slot& slot, TimePoint now) {
+    slot.rejected = Timed{slot.learned->address, now + kRejectCooldown};
+    slot.learned.reset();
+    last_result_ = LearnResult::Rejected;
 }
 
 DnsBlockLearner::Status DnsBlockLearner::status(TimePoint now) const {
@@ -575,7 +617,8 @@ DnsBlockLearner::Status DnsBlockLearner::status(TimePoint now) const {
         status.state = LearnState::Probing;
     } else if (pending) {
         status.state = LearnState::Confirming;
-    } else if (is_conclusive(last_result_) || last_result_ == LearnResult::Rejected) {
+    } else if (is_conclusive(last_result_) || last_result_ == LearnResult::Rejected ||
+               last_result_ == LearnResult::ManualDns) {
         status.state = LearnState::Idle;
     }
     return status;

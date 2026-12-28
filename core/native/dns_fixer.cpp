@@ -17,8 +17,8 @@
 #include "sdpi/dns_block_prober.hpp"
 #include "sdpi/dns_fixer.hpp"
 #include "sdpi/dns_poison.hpp"
-#include "sdpi/dns_resolver_health.hpp"
 #include "sdpi/dns_work_queues.hpp"
+#include "sdpi/doh_client.hpp"
 #include "sdpi/engine_log.hpp"
 #include "sdpi/types.hpp"
 
@@ -49,14 +49,9 @@ constexpr std::size_t kUdpHeaderSize = 8;
 constexpr std::size_t kIpv4HeaderSize = 20;
 constexpr std::size_t kIpv6HeaderSize = 40;
 constexpr std::size_t kMaxCacheEntries = 1024;
-constexpr std::size_t kMaxDohBody = 65535;
-constexpr int kDohIoTimeoutMs = 1200;
+constexpr std::size_t kMaxHeldReplies = 32;
 constexpr auto kQueryTimeout = std::chrono::seconds(5);
-constexpr auto kResolverCooldown = std::chrono::seconds(60);
 constexpr uint16_t kRa = 0x0080;
-
-constexpr std::string_view kResolvers[] = {"1.1.1.1", "1.0.0.1", "8.8.8.8"};
-using ResolverHealth = detail::DnsResolverHealth<std::size(kResolvers)>;
 
 void write_u16(uint8_t* bytes, uint16_t value) noexcept {
     bytes[0] = static_cast<uint8_t>(value >> 8);
@@ -215,27 +210,6 @@ static_assert([] {
     wire[43] = 8; // Nonzero offset
     return !find_udp_header(wire);
 }());
-
-bool has_dns_content_type(HINTERNET request, DWORD& error) noexcept {
-    wchar_t buffer[128]{};
-    DWORD size = sizeof(buffer);
-    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
-                            buffer, &size, WINHTTP_NO_HEADER_INDEX)) {
-        error = GetLastError();
-        return false;
-    }
-    std::wstring_view type(buffer, std::find(std::begin(buffer), std::end(buffer), L'\0'));
-    type = type.substr(0, type.find(L';'));
-    const auto first = type.find_first_not_of(L" \t");
-    if (first == std::wstring_view::npos) {
-        return false;
-    }
-    type = type.substr(first, type.find_last_not_of(L" \t") - first + 1);
-    constexpr std::wstring_view expected = L"application/dns-message";
-    return type.size() == expected.size() &&
-           CompareStringOrdinal(type.data(), static_cast<int>(type.size()), expected.data(),
-                                static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
-}
 
 struct WorkItem {
     Question question;
@@ -411,10 +385,12 @@ bool send_response(EngineLog& log, Ipv6ScopeCache& scopes, const DnsFixer::SendP
 } // namespace
 
 struct DnsFixer::State {
-    State(bool initial_enabled, EngineLog& logger, ProfileSet profiles, Lookup doh_lookup)
+    State(bool initial_enabled, EngineLog& logger, ProfileSet profiles, DnsFixerOptions options)
         : log(logger), enabled(initial_enabled), enabled_profiles(profiles),
-          lookup(std::move(doh_lookup)),
-          prober(learner, logger, [this] { return active(); },
+          learning(options.learning), lookup(std::move(options.lookup)),
+          held_doh(logger, [this] { return !active(); }),
+          probe_doh(logger, [this] { return !active(); }),
+          prober(learner, logger, profiles, [this] { return active(); },
                  [this](std::string_view name, uint16_t type) { return ask_doh(name, type); }) {}
 
     [[nodiscard]] bool active() const noexcept {
@@ -425,14 +401,13 @@ struct DnsFixer::State {
         return active() && SteadyClock::now() < deadline;
     }
 
-    std::optional<AnswerSet> resolve(HINTERNET session, std::string_view name, uint16_t type,
-                                     TimePoint deadline) {
-        auto query = build_address_query(name, type, 0);
+    std::optional<AnswerSet> resolve(HINTERNET session, std::string_view name, TimePoint deadline) {
+        auto query = build_address_query(name, kTypeA, 0);
         const auto query_size = static_cast<DWORD>(query.size);
         constexpr wchar_t headers[] =
             L"Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n";
 
-        ResolverHealth::Tried tried;
+        DohResolverHealth::Tried tried;
         bool answered = false; // A resolver stated that the name does not exist.
         while (should_resolve(deadline)) {
             const auto started = SteadyClock::now();
@@ -441,7 +416,7 @@ struct DnsFixer::State {
                 break;
             }
             tried.set(*index);
-            const auto resolver = kResolvers[*index];
+            const auto resolver = kDohResolvers[*index];
             const auto mark_failed = [&] {
                 resolver_health.failed(*index, SteadyClock::now());
             };
@@ -515,13 +490,13 @@ struct DnsFixer::State {
                     break;
                 }
                 if (received == 0) {
-                    if (auto answers = parse_address_reply(Bytes(body.data(), used), name, type, {})) {
+                    if (auto answers = parse_address_reply(Bytes(body.data(), used), name, kTypeA, {})) {
                         resolver_health.succeeded(*index);
                         return answers;
                     }
                     // Often specific to this name (e.g. NXDOMAIN), so no cooldown. After
                     // SERVFAIL or REFUSED the resolvers in cooldown are still worth trying.
-                    const bool nxdomain = is_nxdomain_reply(Bytes(body.data(), used), name, type);
+                    const bool nxdomain = is_nxdomain_reply(Bytes(body.data(), used), name);
                     answered = answered || nxdomain;
                     log.write("doh resolver={} stage={} winhttp_error=0", resolver,
                               nxdomain ? "nxdomain" : "invalid_dns_message");
@@ -555,19 +530,26 @@ struct DnsFixer::State {
         return static_cast<bool>(session);
     }
 
+    // The lookups of the DNS workers, which only need A records.
     std::optional<AnswerSet> ask_resolvers(InternetHandle& session, std::string_view name,
-                                           uint16_t type, TimePoint deadline) {
+                                           TimePoint deadline) {
         if (lookup) {
-            return lookup(name, type);
+            return lookup(name, kTypeA);
         }
-        return open_session(session) ? resolve(session.get(), name, type, deadline) : std::nullopt;
+        return open_session(session) ? resolve(session.get(), name, deadline) : std::nullopt;
+    }
+
+    // The lookups for learning. They stop promptly when the engine does.
+    std::optional<AnswerSet> ask_resolvers(DohClient& client, std::string_view name, uint16_t type,
+                                           TimePoint deadline) {
+        return lookup ? lookup(name, type) : client.lookup(name, type, deadline);
     }
 
     // Only called from the thread of the prober.
     ProbeReply ask_doh(std::string_view name, uint16_t type) {
         ProbeReply reply;
         const auto answers =
-            ask_resolvers(probe_session, name, type, SteadyClock::now() + kQueryTimeout);
+            ask_resolvers(probe_doh, name, type, SteadyClock::now() + kQueryTimeout);
         if (!answers) {
             reply.kind = ReplyKind::Failed;
             return reply;
@@ -580,13 +562,12 @@ struct DnsFixer::State {
         return reply;
     }
 
-    std::optional<AnswerSet> get_answers(const WorkItem& item, InternetHandle& session,
-                                         AnswerCache& cache, bool& cache_hit) {
-        const std::string_view name = item.question.name.view();
-        const uint16_t type = item.question.type;
+    template <typename Ask>
+    std::optional<AnswerSet> get_answers(const WorkItem& item, AnswerCache& cache, bool& cache_hit,
+                                         Ask&& ask) {
         // The wire name ends with the root label, so the type cannot be mistaken for a label.
-        std::string key(name);
-        key += static_cast<char>(type);
+        std::string key(item.question.name.view());
+        key += static_cast<char>(item.question.type);
         const auto now = SteadyClock::now();
         const auto cached = cache.find(key);
         if (cached != cache.end()) {
@@ -601,7 +582,7 @@ struct DnsFixer::State {
             cache.erase(cached);
         }
 
-        auto answers = ask_resolvers(session, name, type, item.deadline);
+        auto answers = ask();
         if (answers) {
             if (cache.size() >= kMaxCacheEntries) {
                 cache.erase(cache.begin());
@@ -633,11 +614,11 @@ struct DnsFixer::State {
         return true;
     }
 
-    // Queues a reply that contains a learned address. On a false result the caller delivers
+    // Holds back a reply that contains a learned address. On a false result the caller delivers
     // the original reply, which is always better than none if the address was learned wrongly.
     bool hold_learned(Bytes original, const WINDIVERT_ADDRESS& address, std::size_t udp_offset,
                       Bytes dns, const Question& question) noexcept {
-        if (question.type != kTypeA && question.type != kTypeAAAA) {
+        if (!learning || (question.type != kTypeA && question.type != kTypeAAAA)) {
             return false;
         }
         const auto now = SteadyClock::now();
@@ -647,25 +628,91 @@ struct DnsFixer::State {
             return false;
         }
         try {
-            return enqueue(DnsQueue::Poison, WorkItem{
-                question, {original.begin(), original.end()}, learned, address,
-                udp_offset, now + kQueryTimeout});
+            WorkItem item{question, {original.begin(), original.end()}, learned, address,
+                          udp_offset, now + kQueryTimeout};
+            std::lock_guard lock(queue_mutex);
+            if (!active() || held.size() >= kMaxHeldReplies) {
+                return false;
+            }
+            held.push_back(std::move(item));
         } catch (const std::bad_alloc&) {
             return false;
         }
+        held_ready.notify_one();
+        return true;
     }
 
-    // Always true for a built-in block address.
     bool may_replace(const WorkItem& item, const AnswerSet& answers) {
-        if (!item.learned) {
-            return true;
-        }
         std::vector<BlockAddress> real;
         for (std::size_t i = 0; i < answers.count; ++i) {
             real.push_back(BlockAddress::from(
                 Bytes(answers.addresses[i]).first(address_size(item.question.type))));
         }
-        return learner.may_replace(*item.learned, real, SteadyClock::now());
+        return learner.may_replace(item.question.name.view(), *item.learned, real, SteadyClock::now());
+    }
+
+    // Sends the original datagram of an item that could not be answered.
+    void reinject(const WorkItem& item, std::string_view action) {
+        const bool sent =
+            send_packet(item.packet.data(), static_cast<uint32_t>(item.packet.size()), &item.address);
+        const DWORD send_error = sent ? ERROR_SUCCESS : GetLastError();
+        if (enabled.load(std::memory_order_acquire)) {
+            if (sent) {
+                log_query(log, enabled_profiles, item.question, item.address, item.packet,
+                          item.udp_offset, action);
+            } else {
+                log_query(log, enabled_profiles, item.question, item.address, item.packet, item.udp_offset,
+                          action == "doh-fail" ? "doh-fail-dropped" : "dropped");
+                log.write("dns reinject_failed win32_error={} if_idx={}", send_error,
+                          item.address.Network.IfIdx);
+            }
+        }
+    }
+
+    // Replies with a learned address have a queue, a thread and DoH connections of their
+    // own, so that they can never make a reply with a built-in address expire. After a stop
+    // this still delivers what is left in the queue.
+    void held_loop() {
+        AnswerCache cache;
+        for (;;) {
+            WorkItem item;
+            {
+                std::unique_lock lock(queue_mutex);
+                held_ready.wait(lock, [this] {
+                    return stopping.load(std::memory_order_acquire) || !held.empty();
+                });
+                if (held.empty()) {
+                    return;
+                }
+                item = std::move(held.front());
+                held.pop_front();
+            }
+            std::string_view action = "passthrough";
+            try {
+                if (should_resolve(item.deadline)) {
+                    bool cached = false;
+                    const auto answers = get_answers(item, cache, cached, [&] {
+                        return ask_resolvers(held_doh, item.question.name.view(),
+                                             item.question.type, item.deadline);
+                    });
+                    if (answers && should_resolve(item.deadline) && may_replace(item, *answers) &&
+                        send_response(log, scopes, send_packet, item.packet, item.address,
+                                      item.udp_offset, item.question, *answers)) {
+                        count_profile_fix(item.question);
+                        poison_replaced.fetch_add(1, std::memory_order_relaxed);
+                        log_query(log, enabled_profiles, item.question, item.address, item.packet,
+                                  item.udp_offset, "poison-replaced");
+                        continue;
+                    }
+                    if (!answers && active()) {
+                        action = "doh-fail";
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+                // Deliver the original reply.
+            }
+            reinject(item, action);
+        }
     }
 
     void worker_loop(DnsQueue kind) {
@@ -695,8 +742,10 @@ struct DnsFixer::State {
             try {
                 if (should_resolve(item.deadline)) {
                     bool cached = false;
-                    const auto answers = get_answers(item, session, cache, cached);
-                    if (answers && should_resolve(item.deadline) && may_replace(item, *answers) &&
+                    const auto answers = get_answers(item, cache, cached, [&] {
+                        return ask_resolvers(session, item.question.name.view(), item.deadline);
+                    });
+                    if (answers && should_resolve(item.deadline) &&
                         send_response(log, scopes, send_packet, item.packet, item.address,
                                       item.udp_offset, item.question, *answers)) {
                         count_profile_fix(item.question);
@@ -716,35 +765,22 @@ struct DnsFixer::State {
                     }
                 }
             } catch (const std::bad_alloc&) {
-                // Only outbound queries and replies with a learned address have an
-                // original datagram to fall back to.
+                // Only outbound queries have an original datagram to fall back to.
             }
-            if (replacing_poison && !item.learned) {
+            if (replacing_poison) {
                 // Includes resolution/injection failure, expiry, disable and shutdown.
                 poison_dropped.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            const bool sent =
-                send_packet(item.packet.data(), static_cast<uint32_t>(item.packet.size()), &item.address);
-            const DWORD send_error = sent ? ERROR_SUCCESS : GetLastError();
-            if (enabled.load(std::memory_order_acquire)) {
-                if (sent) {
-                    log_query(log, enabled_profiles, item.question, item.address, item.packet,
-                              item.udp_offset, action);
-                } else {
-                    log_query(log, enabled_profiles, item.question, item.address, item.packet, item.udp_offset,
-                              action == "doh-fail" ? "doh-fail-dropped" : "dropped");
-                    log.write("dns reinject_failed win32_error={} if_idx={}", send_error,
-                              item.address.Network.IfIdx);
-                }
-            }
+            reinject(item, action);
         }
     }
 
     EngineLog& log;
     std::atomic<bool> enabled;
     const ProfileSet enabled_profiles;
-    const Lookup lookup;
+    const bool learning;
+    const DnsFixerOptions::Lookup lookup;
     std::atomic<bool> stopping{true};
     std::atomic<uint64_t> queries_seen{0};
     std::atomic<uint64_t> queries_fixed{0};
@@ -755,22 +791,26 @@ struct DnsFixer::State {
     std::atomic<uint64_t> non_target_queries{0};
     std::array<std::atomic<uint64_t>, kProfileCount> profile_fixes{};
     Ipv6ScopeCache scopes;
-    ResolverHealth resolver_health{kResolverCooldown};
+    DohResolverHealth resolver_health{kResolverCooldown};
     DnsBlockLearner learner;
-    InternetHandle probe_session{nullptr, WinHttpCloseHandle};
+    DohClient held_doh;  // Only used by held_worker.
+    DohClient probe_doh; // Only used by the thread of the prober.
 
     std::mutex queue_mutex;
     std::condition_variable outbound_ready;
     std::condition_variable poison_ready;
+    std::condition_variable held_ready;
     detail::DnsWorkQueues<WorkItem> queues;
+    std::deque<WorkItem> held; // Replies with a learned address.
     SendPacket send_packet;
     std::thread outbound_worker;
     std::thread poison_worker;
+    std::thread held_worker;
     DnsBlockProber prober; // Last, because its thread uses the members above.
 };
 
-DnsFixer::DnsFixer(bool enabled, EngineLog& log, ProfileSet enabled_profiles, Lookup lookup)
-    : state_(std::make_unique<State>(enabled, log, enabled_profiles, std::move(lookup))) {}
+DnsFixer::DnsFixer(bool enabled, EngineLog& log, ProfileSet enabled_profiles, DnsFixerOptions options)
+    : state_(std::make_unique<State>(enabled, log, enabled_profiles, std::move(options))) {}
 
 DnsFixer::~DnsFixer() {
     stop();
@@ -782,7 +822,10 @@ void DnsFixer::start(SendPacket send_packet) {
     try {
         state_->outbound_worker = std::thread(&State::worker_loop, state_.get(), DnsQueue::Outbound);
         state_->poison_worker = std::thread(&State::worker_loop, state_.get(), DnsQueue::Poison);
-        state_->prober.start();
+        if (state_->learning) {
+            state_->held_worker = std::thread(&State::held_loop, state_.get());
+            state_->prober.start();
+        }
     } catch (...) {
         stop();
         throw;
@@ -790,15 +833,15 @@ void DnsFixer::start(SendPacket send_packet) {
 }
 
 void DnsFixer::stop() {
-    std::deque<WorkItem> poison;
     {
         std::lock_guard lock(state_->queue_mutex);
         state_->stopping.store(true, std::memory_order_release);
-        state_->queues.take_poison(poison);
+        state_->poison_dropped.fetch_add(state_->queues.discard_poison(), std::memory_order_relaxed);
     }
     state_->prober.request_stop();
     state_->outbound_ready.notify_one();
     state_->poison_ready.notify_one();
+    state_->held_ready.notify_one();
     const bool was_running = state_->outbound_worker.joinable();
     if (was_running) {
         state_->outbound_worker.join();
@@ -806,16 +849,10 @@ void DnsFixer::stop() {
     if (state_->poison_worker.joinable()) {
         state_->poison_worker.join();
     }
-    state_->prober.stop();
-    state_->probe_session.reset();
-    for (const WorkItem& item : poison) {
-        if (item.learned) {
-            (void)state_->send_packet(
-                item.packet.data(), static_cast<uint32_t>(item.packet.size()), &item.address);
-        } else {
-            state_->poison_dropped.fetch_add(1, std::memory_order_relaxed);
-        }
+    if (state_->held_worker.joinable()) {
+        state_->held_worker.join();
     }
+    state_->prober.stop();
     if (was_running && state_->enabled.load(std::memory_order_acquire)) {
         state_->log.write("dns summary queries_seen={} queries_fixed={} non_target_passthrough={} "
                           "doh_failures={} cache_hits={} dns_poison_replaced={} dns_poison_dropped={}",
@@ -964,7 +1001,8 @@ void DnsFixer::populate_stats(EngineStatsSnapshot& stats) const noexcept {
         stats.profiles[i].dns_fixes = state_->profile_fixes[i].load(std::memory_order_relaxed);
     }
     const auto learning = state_->learner.status(SteadyClock::now());
-    stats.dns_learning_state = to_string(state_->active() ? learning.state : LearnState::Disabled);
+    const bool may_learn = state_->learning && state_->active();
+    stats.dns_learning_state = to_string(may_learn ? learning.state : LearnState::Disabled);
     stats.dns_learning_result = to_string(learning.last_result);
     stats.dns_learned_addresses = learning.learned;
 }

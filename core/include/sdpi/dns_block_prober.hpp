@@ -10,19 +10,28 @@
 #include <string_view>
 #include <thread>
 
+struct HKEY__;
+
 namespace discorddpi {
 
 class EngineLog;
+
+// Whether the DNS servers of an adapter were set by the user, an administrator or a program
+// instead of coming from the network. Windows keeps those apart from the ones it receives.
+// True as well if that cannot be read. `machine` is HKEY_LOCAL_MACHINE except in tests.
+[[nodiscard]] bool has_manual_dns(HKEY__* machine, std::string_view adapter_name);
 
 // Watches the network connection and runs the probes that DnsBlockLearner asks for, on its
 // own low-traffic thread. Never touches the packet path or the DNS workers.
 class DnsBlockProber {
 public:
     using IsActive = std::function<bool()>;
-    // Both are only called from the probing thread.
+    // Both are only called from the probing thread. A lookup has to return soon after
+    // `IsActive` becomes false, because stop() waits for it.
     using AskDoh = std::function<ProbeReply(std::string_view wire_name, uint16_t type)>;
 
-    DnsBlockProber(DnsBlockLearner& learner, EngineLog& log, IsActive is_active, AskDoh ask_doh);
+    DnsBlockProber(DnsBlockLearner& learner, EngineLog& log, ProfileSet enabled_profiles,
+                   IsActive is_active, AskDoh ask_doh);
     ~DnsBlockProber();
 
     DnsBlockProber(const DnsBlockProber&) = delete;
@@ -55,6 +64,7 @@ private:
 
     DnsBlockLearner& learner_;
     EngineLog& log_;
+    const ProfileSet enabled_profiles_;
     const IsActive is_active_;
     const AskDoh ask_doh_;
     std::atomic<uint32_t> probe_port_{0};
