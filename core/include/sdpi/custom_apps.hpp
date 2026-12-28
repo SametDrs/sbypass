@@ -74,9 +74,6 @@ struct AppInspection {
     Sha256 sha256{};
 };
 
-// Checks the signature of an open file; `path` is informative. Tests replace it.
-using SignatureCheck = std::function<SignatureResult(void* file, const std::wstring& path)>;
-
 // Reads one file completely. Does not use WinDivert. Tries again for a short time if the
 // file is busy or its signature cannot be checked.
 [[nodiscard]] AppInspection inspect_app(

@@ -45,7 +45,7 @@ public:
         std::string_view wire_name, uint16_t type, TimePoint deadline);
 
 private:
-    enum class Outcome : uint8_t { Answer, NoName, Unusable, Failed, Stopped };
+    enum class Outcome : uint8_t { Answer, NoName, Unusable, Failed, Expired, Cancelled };
 
     bool open_session() noexcept;
     Outcome ask(std::string_view resolver, std::string_view wire_name, uint16_t type,

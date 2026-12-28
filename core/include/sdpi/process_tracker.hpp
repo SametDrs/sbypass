@@ -52,6 +52,7 @@ struct ProcessTrackerConfig {
     bool discover_all_user_profiles{true};
     ProfileSet enabled_profiles{profile_bit(Profile::Discord)};
     std::vector<CustomApp> custom_apps{}; // Always verified, whatever verify_signature says
+    SignatureCheck check_signature{}; // For the built-in profiles; empty except in tests
 
     [[nodiscard]] ProfileSet eligible_profiles() const noexcept {
         // Only the legacy Discord profile supports running without verification.

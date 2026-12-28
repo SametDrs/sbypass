@@ -152,6 +152,7 @@ std::optional<dns_wire::AnswerSet> DohClient::lookup(
             break;
         }
         tried.set(*index);
+        const auto started = SteadyClock::now();
         switch (ask(resolvers_[*index], wire_name, type, deadline, answers)) {
         case Outcome::Answer:
             health_.succeeded(*index);
@@ -164,7 +165,16 @@ std::optional<dns_wire::AnswerSet> DohClient::lookup(
         case Outcome::Failed:
             health_.failed(*index, SteadyClock::now());
             break;
-        case Outcome::Stopped:
+        case Outcome::Expired: {
+            // The deadline includes earlier resolvers. Blame this one only if it used up a
+            // full I/O timeout by itself, so that the next lookup starts with another one.
+            const auto now = SteadyClock::now();
+            if (now - started >= std::chrono::milliseconds(kDohIoTimeoutMs)) {
+                health_.failed(*index, now);
+            }
+            return std::nullopt;
+        }
+        case Outcome::Cancelled: // Says nothing about the resolver.
             return std::nullopt;
         }
     }
@@ -207,16 +217,30 @@ DohClient::Outcome DohClient::ask(
         return fail("options", GetLastError());
     }
 
+    const auto interrupted = [&]() -> std::optional<Outcome> {
+        if (is_cancelled_()) {
+            return Outcome::Cancelled;
+        }
+        if (SteadyClock::now() >= deadline) {
+            log_.write("dns learn doh resolver={} stage=deadline error=0", resolver);
+            return Outcome::Expired;
+        }
+        return std::nullopt;
+    };
     // Starts one asynchronous step and waits for it. Returns nullopt on success.
     const auto run = [&](std::string_view stage, auto&& start) -> std::optional<Outcome> {
+        // Also between steps, because a body in many small parts never makes a step wait.
+        if (const auto outcome = interrupted()) {
+            return outcome;
+        }
         exchange->begin();
         if (!start()) {
             return fail(stage, GetLastError());
         }
         std::unique_lock lock(exchange->mutex);
         while (!exchange->ready.wait_for(lock, kCancelPoll, [&] { return exchange->done; })) {
-            if (is_cancelled_() || SteadyClock::now() >= deadline) {
-                return Outcome::Stopped;
+            if (const auto outcome = interrupted()) {
+                return outcome;
             }
         }
         const DWORD error = exchange->error;

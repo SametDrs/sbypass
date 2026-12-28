@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -16,13 +18,24 @@ struct SignatureResult {
     bool unavailable{false};
 };
 
+// Checks the signature of an open file; `path` is informative. Without a file, the one at
+// `path` is checked. Tests replace it.
+using SignatureCheck = std::function<SignatureResult(void* file, const std::wstring& path)>;
+
 class SignatureVerifier {
 public:
-    explicit SignatureVerifier(std::wstring required_signer = L"Discord Inc.");
+    // Pause before a file is checked again after its check was unavailable.
+    static constexpr std::chrono::seconds kUnavailableRetryDelay{2};
+
+    // An empty `check` stands for the check by Windows.
+    explicit SignatureVerifier(
+        std::wstring required_signer = L"Discord Inc.", SignatureCheck check = {});
 
     // Verifies Authenticode signature offline (no network CRL fetch) and checks
     // whether the signer's simple display name matches `required_signer_`.
-    // Results are cached by (normalized_path, file_size, last_write_time).
+    // Results are cached by (normalized_path, file_size, last_write_time). An unavailable
+    // result is only repeated for kUnavailableRetryDelay, so that a lasting error does not
+    // cause a check for every event.
     [[nodiscard]] SignatureResult verify_file(const std::wstring& file_path) const;
 
     // Checks an already open file, without the cache and without a required signer. Both
@@ -48,6 +61,7 @@ private:
         uint64_t file_size{0};
         uint64_t last_write_time{0};
         SignatureResult result{};
+        std::chrono::steady_clock::time_point retry_at{}; // Only if result.unavailable
     };
 
     [[nodiscard]] static SignatureResult verify_file_uncached(
@@ -56,6 +70,7 @@ private:
         void* file = nullptr);
 
     std::wstring required_signer_;
+    SignatureCheck check_;
     mutable std::shared_mutex mutex_;
     mutable std::unordered_map<std::wstring, CacheEntry> cache_;
 };

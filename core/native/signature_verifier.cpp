@@ -158,8 +158,8 @@ std::wstring extract_signer_display_name(const std::wstring& file_path) {
 
 } // namespace
 
-SignatureVerifier::SignatureVerifier(std::wstring required_signer)
-    : required_signer_(std::move(required_signer)) {}
+SignatureVerifier::SignatureVerifier(std::wstring required_signer, SignatureCheck check)
+    : required_signer_(std::move(required_signer)), check_(std::move(check)) {}
 
 SignatureResult SignatureVerifier::verify_file(const std::wstring& file_path) const {
     if (file_path.empty()) {
@@ -179,16 +179,20 @@ SignatureResult SignatureVerifier::verify_file(const std::wstring& file_path) co
         const auto it = cache_.find(key);
         if (it != cache_.end() &&
             it->second.file_size == file_size &&
-            it->second.last_write_time == last_write) {
+            it->second.last_write_time == last_write &&
+            (!it->second.result.unavailable ||
+             std::chrono::steady_clock::now() < it->second.retry_at)) {
             return it->second.result;
         }
     }
 
-    SignatureResult computed = verify_file_uncached(file_path, required_signer_);
+    SignatureResult computed =
+        check_ ? check_(nullptr, file_path) : verify_file_uncached(file_path, required_signer_);
 
     {
+        const auto retry_at = std::chrono::steady_clock::now() + kUnavailableRetryDelay;
         std::unique_lock lock(mutex_);
-        cache_[key] = CacheEntry{file_size, last_write, computed};
+        cache_[key] = CacheEntry{file_size, last_write, computed, retry_at};
     }
     return computed;
 }

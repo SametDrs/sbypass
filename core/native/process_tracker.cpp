@@ -284,7 +284,7 @@ bool ProcessTracker::is_path_under_roots(
 ProcessTracker::ProcessTracker(ProcessTrackerConfig config, EngineLog* log)
     : config_(std::move(config)),
       log_(log),
-      verifier_(L""),
+      verifier_(L"", config_.check_signature),
       custom_apps_(config_.custom_apps, log) {
     for (const auto& r : config_.install_roots) {
         add_unique_root(normalized_roots_, r);
@@ -633,6 +633,12 @@ PidResolution ProcessTracker::resolve_pid(uint32_t pid) {
     // 4. Verify profile name + path boundary (for Discord) + Authenticode signature.
     SignatureResult sig{};
     const auto matched_profile = matches_discord_binary_unlocked(exe_path, sig);
+    if (!matched_profile.has_value() && sig.unavailable) {
+        // Windows could not check the signature now, so this is neither a target nor
+        // remembered as none. The next event or scan asks again.
+        CloseHandle(h);
+        return {};
+    }
     if (!matched_profile.has_value()) {
         const auto custom_app = pid == ui_pid_.load(std::memory_order_acquire)
             ? std::nullopt : custom_apps_.find(exe_path);

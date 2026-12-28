@@ -591,6 +591,58 @@ void test_signature_retry() {
     CHECK(checks == 1 && bad.file_states()[0].state == CustomAppState::Changed);
 }
 
+// At logon the trust service may not be ready when Discord starts.
+void test_trust_outage_for_built_in_profile() {
+    const TempDir dir;
+    const auto path = inspect_app(dir.program(L"Discord.exe").wstring()).path;
+    enum class Answer { None, Bad, Good };
+    std::atomic<Answer> answer{Answer::None};
+    std::atomic<int> checks{0};
+    ProcessTrackerConfig config{};
+    config.discover_all_user_profiles = false;
+    config.install_roots = {fs::path(path).parent_path().wstring()};
+    config.check_signature = [&](void*, const std::wstring&) {
+        ++checks;
+        switch (answer.load()) {
+        case Answer::Good: return signed_by(L"Discord Inc.");
+        case Answer::Bad:
+            return SignatureResult{false, false, L"Discord Inc.", static_cast<uint32_t>(TRUST_E_BAD_DIGEST), false};
+        case Answer::None: break;
+        }
+        auto result = no_answer();
+        result.signer_subject = L"Discord Inc.";
+        return result;
+    };
+    const SuspendedProcess process(path);
+    {
+        ProcessTracker tracker(config);
+        // A lasting error: never a match, and one check per pause however many events come.
+        const auto begin = SteadyClock::now();
+        int events = 0;
+        while (checks < 2 && SteadyClock::now() - begin < 20s) {
+            CHECK(!tracker.is_discord_pid(process.pid()));
+            ++events;
+            std::this_thread::sleep_for(5ms);
+        }
+        CHECK(checks == 2 && events > 20);
+        CHECK(SteadyClock::now() - begin >= SignatureVerifier::kUnavailableRetryDelay);
+        // The service works again: the same process becomes a target.
+        answer = Answer::Good;
+        CHECK(eventually([&] { return tracker.is_discord_pid(process.pid()); }));
+        CHECK(checks == 3);
+        CHECK(tracker.classify_pid(process.pid())->profile == Profile::Discord);
+    }
+    // A bad signature is an answer: the process stays refused and is not checked again.
+    answer = Answer::Bad;
+    checks = 0;
+    ProcessTracker tracker(config);
+    CHECK(!tracker.is_discord_pid(process.pid()));
+    answer = Answer::Good;
+    std::this_thread::sleep_for(SignatureVerifier::kUnavailableRetryDelay + 100ms);
+    CHECK(!tracker.is_discord_pid(process.pid()));
+    CHECK(checks == 1);
+}
+
 // A program can set all file times back, but not the change journal.
 void test_times_set_back() {
     const TempDir dir;
@@ -926,6 +978,8 @@ struct Registrar {
         sbypass_test::register_test("custom_app_stop_during_callback", &test_stop_during_callback);
         sbypass_test::register_test("custom_app_change_during_check", &test_change_during_check);
         sbypass_test::register_test("custom_app_signature_retry", &test_signature_retry);
+        sbypass_test::register_test("trust_outage_for_built_in_profile",
+                                    &test_trust_outage_for_built_in_profile);
         sbypass_test::register_test("custom_app_times_set_back", &test_times_set_back);
         sbypass_test::register_test("custom_app_short_path", &test_short_path);
         sbypass_test::register_test("custom_app_running_process", &test_running_process);

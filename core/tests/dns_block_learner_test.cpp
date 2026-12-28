@@ -16,7 +16,9 @@
 #include "test_support.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <initializer_list>
@@ -1096,6 +1098,71 @@ void test_doh_lookup_is_cancelled_promptly() {
     WSACleanup();
 }
 
+// Neither server ever answers the TLS handshake. Both use the same port.
+void test_doh_deadline_moves_to_the_next_resolver() {
+    WSADATA winsock{};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+    std::array<SOCKET, 2> listeners{};
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    for (std::size_t i = 0; i < listeners.size(); ++i) {
+        listeners[i] = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK + static_cast<u_long>(i));
+        int size = sizeof(local);
+        CHECK(::bind(listeners[i], reinterpret_cast<const sockaddr*>(&local), size) == 0);
+        CHECK(::listen(listeners[i], 16) == 0);
+        CHECK(::getsockname(listeners[i], reinterpret_cast<sockaddr*>(&local), &size) == 0);
+    }
+    std::vector<SOCKET> clients;
+    // Index of the server that received connections since the last call, if only one did.
+    const auto asked = [&]() -> std::optional<std::size_t> {
+        std::optional<std::size_t> result;
+        bool both = false;
+        for (std::size_t i = 0; i < listeners.size(); ++i) {
+            for (;;) {
+                fd_set readable;
+                FD_ZERO(&readable);
+                FD_SET(listeners[i], &readable);
+                const timeval now{0, 0};
+                if (::select(0, &readable, nullptr, nullptr, &now) != 1) {
+                    break;
+                }
+                clients.push_back(::accept(listeners[i], nullptr, nullptr));
+                both = both || (result && *result != i);
+                result = i;
+            }
+        }
+        return both ? std::nullopt : result;
+    };
+    EngineLog log{std::filesystem::path{}};
+    {
+        TimePoint cancel_at = TimePoint::max();
+        DohClient doh(log, [&] { return SteadyClock::now() >= cancel_at; },
+                      {"127.0.0.1", "127.0.0.2", "127.0.0.2"}, ntohs(local.sin_port));
+        const auto look_up = [&](std::chrono::milliseconds time) {
+            CHECK(!doh.lookup(kSite, dns_wire::kTypeA, SteadyClock::now() + time));
+            return asked();
+        };
+        constexpr auto kFullTimeout = std::chrono::milliseconds(kDohIoTimeoutMs + 30);
+        // Too short to blame the resolver.
+        CHECK(look_up(300ms) == 0u);
+        // Being cancelled says nothing about it either, however long it took.
+        cancel_at = SteadyClock::now() + kFullTimeout;
+        CHECK(look_up(kFullTimeout) == 0u);
+        cancel_at = TimePoint::max();
+        CHECK(look_up(kFullTimeout) == 0u);
+        // Now it has used up a full timeout, so the next lookup starts with another one.
+        CHECK(look_up(300ms) == 1u);
+    }
+    for (const auto socket : clients) {
+        ::closesocket(socket);
+    }
+    for (const auto socket : listeners) {
+        ::closesocket(socket);
+    }
+    WSACleanup();
+}
+
 void test_unrelated_replies_are_untouched() {
     FixerHarness harness([](std::string_view, uint16_t) {
         CHECK(false);
@@ -1146,6 +1213,8 @@ struct Registrar {
         register_test("learning_is_opt_in", &test_learning_is_opt_in);
         register_test("manual_dns_detection", &test_manual_dns_detection);
         register_test("doh_lookup_is_cancelled_promptly", &test_doh_lookup_is_cancelled_promptly);
+        register_test("doh_deadline_moves_to_the_next_resolver",
+                      &test_doh_deadline_moves_to_the_next_resolver);
         register_test("unrelated_replies_are_untouched", &test_unrelated_replies_are_untouched);
     }
 };
