@@ -38,10 +38,10 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
 }
 const button = (id: string) => element<HTMLButtonElement>(id);
 const phaseText: Record<Phase, [string, string]> = {
-  stopped: ["Kapalı", "Bağlanmak için güç düğmesine basın."],
+  stopped: ["Kapalı", "Açmak için güç düğmesine basın."],
   starting: ["Bağlanıyor…", "Motorun hazır olması bekleniyor."],
-  running: ["Koruma aktif", "Seçili hedeflerin trafiği yönlendiriliyor."],
-  stopping: ["Durduruluyor…", "Bağlantı güvenle kapatılıyor."],
+  running: ["Koruma aktif", ""],
+  stopping: ["Durduruluyor…", "Motor kapatılıyor."],
   error: ["Hata", "Yeniden denemek için güç düğmesine basın."],
 };
 const restartText: [string, string] = ["Yeniden başlatılacak", "Vazgeçmek için güç düğmesine basın."];
@@ -68,11 +68,40 @@ let feedbackTone = "";
 let dismissed = "";
 let timer: number | undefined;
 const number = new Intl.NumberFormat("tr-TR");
+/** Button that lost keyboard focus because it was disabled. */
+let unfocused: HTMLButtonElement | undefined;
+let resetTimer: number | undefined;
+/** The user was told that leaving the settings drops the changes. */
+let warned = false;
+
+/** Leaves unchanged text alone: the status arrives every second and live regions would be announced again. */
+function setText(id: string, text: string) {
+  const node = element(id);
+  if (node.textContent !== text) node.textContent = text;
+}
+/** Disables a button without losing the place of keyboard users. */
+function disable(id: string, disabled: boolean) {
+  const node = button(id);
+  if (disabled && node.matches(":focus-visible")) unfocused = node;
+  node.disabled = disabled;
+  if (!disabled && unfocused === node) {
+    unfocused = undefined;
+    if (document.activeElement === document.body) node.focus();
+  }
+}
+document.addEventListener("focusin", () => { unfocused = undefined; });
+/** Enabled targets as a sentence start, such as "Discord, Roblox ve tarayıcılar". */
+function targets({discord, roblox, browsers}: Preferences["profiles"]) {
+  const names = [discord && "Discord", roblox && "Roblox", browsers && "tarayıcılar"].filter(name => name !== false);
+  const last = names.pop() ?? "";
+  const text = names.length ? `${names.join(", ")} ve ${last}` : last;
+  return text.charAt(0).toLocaleUpperCase("tr") + text.slice(1);
+}
 
 function banner() {
   const error = latest?.ui_error || latest?.last_error;
   const message = feedback || error || latest?.ui_warning || latest?.last_warning || "";
-  element("message").textContent = message;
+  setText("message", message);
   element("banner").dataset.tone = feedback ? feedbackTone : error ? "error" : "warning";
   element("banner").hidden = !message || dismissed === message;
 }
@@ -88,27 +117,27 @@ function controls() {
   const phase = latest?.engine_state;
   const stage = latest?.update.stage;
   const installing = stage === "installing";
-  button("power").disabled = pending || installing || !phase || phase === "starting" || phase === "stopping";
-  button("launch").disabled = pending || !latest || (latest.stats?.active_discord_processes ?? 0) > 0;
-  button("test-run").disabled = testing || !latest;
-  button("test-apply").disabled = pending || installing;
-  for (const id of ["repair", "settings-open", "reset", "logs"]) button(id).disabled = pending || !latest;
-  button("update-install").disabled = stage !== "idle";
-  button("update-check").disabled = stage !== "idle";
-  element("update-check-label").textContent = stage === "checking" ? "Denetleniyor…" : "Güncellemeleri denetle";
+  disable("power", pending || installing || !phase || phase === "starting" || phase === "stopping");
+  disable("launch", pending || !latest || (latest.stats?.active_discord_processes ?? 0) > 0);
+  disable("test-run", testing || !latest);
+  disable("test-apply", pending || installing);
+  for (const id of ["repair", "settings-open", "reset", "logs"]) disable(id, pending || !latest);
+  disable("update-install", stage !== "idle");
+  disable("update-check", stage !== "idle");
+  setText("update-check-label", stage === "checking" ? "Denetleniyor…" : "Güncellemeleri denetle");
   const noTarget = !element("profile-options").querySelector("input:checked");
-  button("save").disabled = pending || installing || !latest || noTarget;
+  disable("save", pending || installing || !latest || noTarget);
   element("profile-hint").hidden = !formBase || !noTarget;
 }
 function renderUpdate({stage, version, percent, error}: Snapshot["update"]) {
   const busy = stage === "downloading" || stage === "installing";
   element("update").hidden = !version && !error;
-  element("update-title").textContent = stage === "downloading" ? `Sürüm ${version} indiriliyor`
+  setText("update-title", stage === "downloading" ? `Sürüm ${version} indiriliyor`
     : stage === "installing" ? `Sürüm ${version} kuruluyor`
-    : error ? "Güncelleme kurulamadı" : `Sürüm ${version} hazır`;
-  element("update-detail").textContent = stage === "downloading" ? `%${number.format(percent)}`
+    : error ? "Güncelleme kurulamadı" : `Sürüm ${version} hazır`);
+  setText("update-detail", stage === "downloading" ? `%${number.format(percent)}`
     : stage === "installing" ? "sbypass kapanıp yeniden açılacak."
-    : error || "Kurulurken koruma kısa süre kesilir.";
+    : error || "Kurulurken koruma kısa süre kesilir.");
   element("update").dataset.tone = error && !busy ? "error" : "";
   element("update-progress").hidden = stage !== "downloading";
   element<HTMLProgressElement>("update-progress").value = percent;
@@ -139,19 +168,24 @@ function testRow(title: string, tone: string, result: string, hint: string) {
 function showTest(note: string, result?: TestResult) {
   testResult = result;
   testKey = currentTestKey();
-  element("test-note").textContent = note;
+  const profiles = result?.profiles ?? [];
+  const hintOf = ({outcome, fixed}: TestResult["profiles"][number]) =>
+    fixed ? "Başka bir bağlantı stratejisi bu hedefi açıyor." : outcomeText[outcome][2];
+  // The same advice for every target is given once.
+  const shared = profiles.length > 1 && profiles.every(item => hintOf(item) === hintOf(profiles[0])) ? hintOf(profiles[0]) : "";
+  setText("test-note", note || shared);
   const names = {discord: "Discord", roblox: "Roblox"};
-  const list = (result?.profiles ?? []).map(({id, outcome, fixed}) => {
-    const [tone, text, hint] = outcomeText[outcome];
-    return testRow(names[id], tone, text, fixed ? "Başka bir bağlantı stratejisi bu hedefi açıyor." : hint);
+  const list = profiles.map(item => {
+    const [tone, text] = outcomeText[item.outcome];
+    return testRow(names[item.id], tone, text, shared ? "" : hintOf(item));
   });
-  if (result && latest?.settings.profiles.browsers) list.push(testRow("Tarayıcılar", "", "Sabit test hedefi yok", ""));
+  if (result && latest?.settings.profiles.browsers) list.push(testRow("Tarayıcılar", "", "Teste dahil değil", ""));
   element("test-results").replaceChildren(...list);
   const offer = result?.suggestion;
   element("test-offer").hidden = !offer;
   element("test-offer-text").textContent = !offer ? ""
     : offer.active ? `Şu anda yedek strateji çalışıyor (${offer.label}). Kalıcı yapılsın mı?`
-    : `Çalışan strateji: ${offer.label}. Ayarlara kaydedilsin mi?`;
+    : `Engeli aşan strateji: ${offer.label}. Ayarlara kaydedilsin mi?`;
   element("test-cancel").hidden = !testing;
   element("test-close").hidden = testing;
   element("test").hidden = false;
@@ -167,23 +201,26 @@ function render(snapshot: Snapshot) {
   latest = snapshot;
   if (prevWarning !== (snapshot.ui_error || snapshot.last_error || snapshot.ui_warning || snapshot.last_warning)) dismissed = "";
   const phase = snapshot.engine_state;
+  const running = phase === "running";
   const [title, subtitle] = snapshot.restart_pending ? restartText : phaseText[phase];
   document.body.dataset.state = phase;
-  element("state-title").textContent = title;
-  element("subtitle").textContent = subtitle;
+  setText("state-title", title);
+  setText("subtitle", running ? `${targets(snapshot.settings.profiles)} için açık.` : subtitle);
   const action = snapshot.restart_pending ? "Yeniden başlatmayı iptal et"
-    : phase === "running" ? "Korumayı durdur" : phase === "error" ? "Yeniden dene" : "Korumayı başlat";
+    : running ? "Korumayı durdur" : phase === "error" ? "Yeniden dene" : phase === "stopped" ? "Korumayı başlat" : title;
   button("power").setAttribute("aria-label", action);
   button("power").title = action;
-  button("power").setAttribute("aria-pressed", String(phase === "running"));
+  const closing = snapshot.settings.general.minimize_to_tray === true ? "Tepsiye küçült" : "Uygulamadan çık";
+  button("close").setAttribute("aria-label", closing);
+  button("close").title = closing;
   const stats = snapshot.stats;
-  element("ping-value").textContent = snapshot.ping_ms == null ? "—" : `${number.format(snapshot.ping_ms)} ms`;
+  element("ping-value").textContent = !running || snapshot.ping_ms == null ? "—" : `${number.format(snapshot.ping_ms)} ms`;
   const seconds = Math.floor((stats?.uptime_ms ?? 0) / 1000);
-  element("uptime").textContent = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+  element("uptime").textContent = !running ? "—" : [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map(n => String(n).padStart(2, "0")).join(":");
-  element("dns-value").textContent = number.format((stats?.dns_queries_fixed ?? 0) + (stats?.dns_poison_replaced ?? 0));
+  element("dns-value").textContent = !running ? "—" : number.format((stats?.dns_queries_fixed ?? 0) + (stats?.dns_poison_replaced ?? 0));
   const online = (stats?.active_discord_processes ?? 0) > 0;
-  element("presence").textContent = online ? "Çalışıyor" : "Çalışmıyor";
+  setText("presence", (online ? "Çalışıyor" : "Çalışmıyor") + (snapshot.settings.profiles.discord ? "" : " · Hedeflerde kapalı"));
   element("presence").classList.toggle("online", online);
   element("app-version").textContent = `v${snapshot.app_version}`;
   renderUpdate(snapshot.update);
@@ -210,22 +247,22 @@ async function perform(job: () => Promise<void>, success?: string) {
 }
 
 const rows = [
-  ["profile-options", "profiles", "discord", "Discord"],
-  ["profile-options", "profiles", "roblox", "Roblox (oyun ve Studio)"],
-  ["profile-options", "profiles", "browsers", "Tarayıcılar (tüm siteler)"],
-  ["general-options", "general", "start_with_windows", "Windows ile başlat"],
-  ["general-options", "general", "start_minimized", "Simge durumunda başlat"],
-  ["general-options", "general", "auto_connect_on_start", "Açılışta otomatik bağlan"],
-  ["general-options", "general", "minimize_to_tray", "Kapatınca tepsiye küçült"],
-  ["general-options", "general", "launch_discord_on_start", "Motor başlayınca Discord'u aç"],
-  ["general-options", "general", "auto_fallback", "Otomatik yedek strateji"],
-  ["general-options", "general", "auto_update_check", "Güncellemeleri otomatik denetle"],
-  ["network-options", "tcp_strategy", "reverse_order", "Ters sıra"],
-  ["network-options", "engine", "ipv6", "IPv6"],
-  ["network-options", "engine", "dns_fix", "DNS düzeltme"],
-  ["network-options", "quic_strategy", "mode", "QUIC engelle"],
+  ["profile-options", "profiles", "discord", "Discord", ""],
+  ["profile-options", "profiles", "roblox", "Roblox (oyun ve Studio)", ""],
+  ["profile-options", "profiles", "browsers", "Tarayıcılar (tüm siteler)", ""],
+  ["general-options", "general", "start_with_windows", "Windows ile başlat", ""],
+  ["general-options", "general", "start_minimized", "Windows ile başlarken pencereyi gizle", ""],
+  ["general-options", "general", "auto_connect_on_start", "Uygulama açılınca korumayı başlat", ""],
+  ["general-options", "general", "minimize_to_tray", "Kapatınca tepsiye küçült", ""],
+  ["general-options", "general", "launch_discord_on_start", "Koruma başlayınca Discord'u aç", ""],
+  ["general-options", "general", "auto_fallback", "Otomatik yedek strateji", "Engel aşılamazsa diğer stratejileri dener."],
+  ["general-options", "general", "auto_update_check", "Güncellemeleri otomatik denetle", ""],
+  ["network-options", "tcp_strategy", "reverse_order", "Ters sıra", "Bölünen parçaları sondan başa gönderir."],
+  ["network-options", "engine", "ipv6", "IPv6", "IPv6 bağlantılarını da işler."],
+  ["network-options", "engine", "dns_fix", "DNS düzeltme", "Engelli adresleri güvenli DNS ile çözer."],
+  ["network-options", "quic_strategy", "mode", "QUIC engelle", "Hedefleri engelin aşılabildiği TCP'ye geçirir."],
 ] as const;
-for (const [group, , key, title] of rows) {
+for (const [group, , key, title, hint] of rows) {
   const label = document.createElement("label");
   label.className = "toggle-row";
   const input = document.createElement("input");
@@ -234,7 +271,20 @@ for (const [group, , key, title] of rows) {
   input.setAttribute("role", "switch");
   const track = document.createElement("span");
   track.className = "switch";
-  label.append(title, input, track);
+  const text = document.createElement("span");
+  const name = document.createElement("span");
+  name.id = `${input.id}-name`;
+  name.textContent = title;
+  input.setAttribute("aria-labelledby", name.id);
+  text.append(name);
+  if (hint) {
+    const detail = document.createElement("small");
+    detail.id = `${input.id}-hint`;
+    detail.textContent = hint;
+    input.setAttribute("aria-describedby", detail.id);
+    text.append(detail);
+  }
+  label.append(text, input, track);
   element(group).append(label);
 }
 element("profile-options").addEventListener("change", controls);
@@ -245,6 +295,7 @@ const stopPolicy = element<HTMLSelectElement>("stop-policy");
 function openSettings() {
   if (!latest) return;
   formBase = structuredClone(latest.settings);
+  warned = false;
   for (const [, group, key] of rows) {
     const raw = (formBase[group] as Record<string, unknown>)[key];
     element<HTMLInputElement>(`pref-${key}`).checked = group === "quic_strategy" ? raw === "drop_discord_quic_443" : raw === true;
@@ -260,6 +311,7 @@ function openSettings() {
 }
 function closeSettings() {
   formBase = undefined;
+  disarmReset();
   document.body.classList.remove("settings-open");
   element("settings-panel").inert = true;
   element("dashboard").inert = false;
@@ -282,6 +334,22 @@ function collect(): Preferences {
   if (stopPolicy.value !== formBase.general.on_stop_discord_action) next.general.on_stop_discord_action = stopPolicy.value;
   return next;
 }
+/** Leaves the settings. The first attempt with unsaved changes only warns. */
+function leaveSettings() {
+  if (!latest || !formBase || pending) return;
+  if (!warned && JSON.stringify(collect()) !== JSON.stringify(latest.settings)) {
+    warned = true;
+    notify("Değişiklikler kaydedilmedi. Kaydedin veya vazgeçmek için bir kez daha geri dönün.", "warning");
+    return;
+  }
+  if (warned) { feedback = ""; banner(); }
+  closeSettings();
+}
+function disarmReset() {
+  window.clearTimeout(resetTimer);
+  resetTimer = undefined;
+  setText("reset", "Varsayılana dön");
+}
 async function finishSettings(command: string, args?: {settings: Preferences}) {
   await invoke(command, args);
   render(await invoke<Snapshot>("get_state"));
@@ -289,19 +357,30 @@ async function finishSettings(command: string, args?: {settings: Preferences}) {
 }
 
 button("settings-open").onclick = openSettings;
-button("back").onclick = closeSettings;
+button("back").onclick = leaveSettings;
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && formBase && !pending) closeSettings();
+  if (event.key === "Escape") leaveSettings();
 });
 element("settings-form").onsubmit = event => {
   event.preventDefault();
   if (button("save").disabled) return;
   void perform(() => finishSettings("save_settings", {settings: collect()}), "Ayarlar kaydedildi.");
 };
-button("reset").onclick = () => void perform(() => finishSettings("reset_settings"), "Varsayılan ayarlar uygulandı.");
+button("reset").onclick = () => {
+  if (resetTimer === undefined) {
+    setText("reset", "Tümü sıfırlansın mı?");
+    resetTimer = window.setTimeout(disarmReset, 4000);
+    return;
+  }
+  disarmReset();
+  void perform(() => finishSettings("reset_settings"), "Varsayılan ayarlar uygulandı.");
+};
 button("power").onclick = () => void perform(() => invoke("toggle"));
 button("launch").onclick = () => void perform(() => invoke("launch_discord"), "Discord başlatıldı.");
-button("repair").onclick = () => void perform(() => invoke("repair_discord"), "Bağlantı onarıldı.");
+button("repair").onclick = () => {
+  const online = (latest?.stats?.active_discord_processes ?? 0) > 0;
+  void perform(() => invoke("repair_discord"), online ? "Discord bağlantısı yenilendi." : "DNS önbelleği temizlendi. Discord çalışmıyor.");
+};
 // Not run through `perform`: protection stays controllable during a test, which gives way to it.
 button("test-run").onclick = async () => {
   if (testing || !latest) return;
@@ -309,9 +388,11 @@ button("test-run").onclick = async () => {
     showTest("Bağlantı testi için korumanın açık olması gerekir. Güç düğmesine basıp yeniden deneyin.");
     return;
   }
+  const keyboard = button("test-run").matches(":focus-visible");
   testing = true;
   button("test-cancel").disabled = false;
   showTest("Hedeflere bağlanılıyor. Engel aşılamazsa diğer stratejiler de denenir; bu bir dakikayı bulabilir.");
+  if (keyboard) button("test-cancel").focus();
   try {
     const result = await invoke<TestResult>("test_connection");
     testing = false;
@@ -320,6 +401,7 @@ button("test-run").onclick = async () => {
     testing = false;
     showTest(String(e));
   }
+  if (keyboard && document.activeElement === document.body) button("test-close").focus();
 };
 button("test-cancel").onclick = () => {
   button("test-cancel").disabled = true;

@@ -40,15 +40,15 @@
       <section class="hero" aria-labelledby="state-title">
         <button id="power" class="dial" aria-label="Korumayı başlat" disabled><span class="rim"></span><span class="face"><svg class="icon" aria-hidden="true"><use href="#i-power"></use></svg></span></button>
         <h1 id="state-title" aria-live="polite">Kapalı</h1>
-        <p id="subtitle">Bağlanmak için güç düğmesine basın.</p>
+        <p id="subtitle">Açmak için güç düğmesine basın.</p>
       </section>
-      <dl class="stats"><div class="stat"><dt><svg class="icon" aria-hidden="true"><use href="#i-ping"></use></svg>Ping</dt><dd id="ping-value">—</dd></div>
+      <dl class="stats"><div class="stat"><dt><svg class="icon" aria-hidden="true"><use href="#i-ping"></use></svg>Discord ping</dt><dd id="ping-value">—</dd></div>
 <div class="stat"><dt><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>Süre</dt><dd id="uptime">—</dd></div>
 <div class="stat"><dt><svg class="icon" aria-hidden="true"><use href="#i-dns"></use></svg>DNS düzeltme</dt><dd id="dns-value">—</dd></div></dl>
       <section class="discord-card" aria-labelledby="discord-title">
         <div class="discord-heading"><span class="discord-icon"><svg class="icon" aria-hidden="true"><use href="#i-discord"></use></svg></span><div><h2 id="discord-title">Discord</h2>
           <p id="presence" class="presence">Denetleniyor…</p></div></div>
-        <div class="discord-actions"><button id="launch">Discord'u başlat <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button><button id="repair"><svg class="icon" aria-hidden="true"><use href="#i-repair"></use></svg> Bağlantıyı onar</button></div>
+        <div class="discord-actions"><button id="launch">Discord'u başlat <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button><button id="repair" title="DNS önbelleğini temizler ve Discord'un ağ bağlantısını yeniler"><svg class="icon" aria-hidden="true"><use href="#i-repair"></use></svg> Bağlantıyı onar</button></div>
       </section>
       <p class="isolation"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg>Yalnızca seçili hedeflerin trafiği işlenir.</p>
     </main>
@@ -70,7 +70,7 @@
           <p id="profile-hint" role="alert" hidden>En az bir hedef açık olmalı.</p>
         </fieldset>
         <fieldset><legend>Genel</legend><div class="group" id="general-options"></div></fieldset>
-        <fieldset><legend>Bağlantı</legend><div class="group"><div class="split-row"><span id="split-label">Bölme modu</span>
+        <fieldset><legend>Bağlantı (gelişmiş)</legend><p class="fieldset-hint">Bağlantınız çalışıyorsa bu ayarları değiştirmeyin.</p><div class="group"><div class="split-row"><span id="split-label">Bölme modu</span>
           <div class="segment" role="radiogroup" aria-labelledby="split-label">
           <label><input type="radio" name="split" value="record_and_sni"><span>Akıllı</span></label>
           <label><input type="radio" name="split" value="sni_middle"><span>SNI orta</span></label>
@@ -78,11 +78,11 @@
           </div></div><div class="split-row"><span id="fake-label">Sahte paket</span>
           <div class="segment" role="radiogroup" aria-labelledby="fake-label">
           <label><input type="radio" name="fake" value="off"><span>Kapalı</span></label>
-          <label><input type="radio" name="fake" value="badseq"><span>Sıra</span></label>
-          <label><input type="radio" name="fake" value="ttl"><span>TTL</span></label>
+          <label><input type="radio" name="fake" value="badseq"><span>Hatalı sıra</span></label>
+          <label><input type="radio" name="fake" value="ttl"><span>Kısa TTL</span></label>
           </div></div><div id="network-options"></div></div></fieldset>
-        <fieldset><legend>Durdurunca Discord</legend><select id="stop-policy" aria-label="Durdurunca Discord">
-          <option value="reset_connections">Bağlantıları sıfırla</option><option value="keep">Dokunma</option><option value="close_discord">Kapat</option></select></fieldset>
+        <fieldset><legend>Koruma durunca Discord</legend><select id="stop-policy" aria-label="Koruma durunca Discord">
+          <option value="reset_connections">Bağlantılarını sıfırla</option><option value="keep">Dokunma</option><option value="close_discord">Kapat</option></select></fieldset>
         <button id="logs" type="button"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg> Log klasörü</button>
         <button id="update-check" type="button"><svg class="icon" aria-hidden="true"><use href="#i-repair"></use></svg> <span id="update-check-label">Güncellemeleri denetle</span></button>
       </div>
