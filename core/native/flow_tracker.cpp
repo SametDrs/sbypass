@@ -35,6 +35,19 @@ bool is_multicast_or_broadcast(const IpAddress128& addr) noexcept {
     return ((addr.words[3] >> 24) & 0xFFu) == 0xFFu;
 }
 
+// Empty if the packet should wait for the check of a custom application. UDP never
+// waits, because its packets are not changed for these applications in any case.
+std::optional<FlowClassification> usable_classification(
+    FlowClassification recorded, uint8_t protocol) noexcept {
+    if (recorded != FlowClassification::Unknown) {
+        return recorded;
+    }
+    if (protocol == static_cast<uint8_t>(Protocol::Udp)) {
+        return FlowClassification::NonDiscord;
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 FlowTracker::FlowTracker(ProcessTracker& process_tracker, FlowTrackerConfig config)
@@ -98,13 +111,57 @@ FlowClassification FlowTracker::resolve_pid_classification(
     if (pid <= 4 || pid == GetCurrentProcessId()) {
         return FlowClassification::NonDiscord;
     }
-    auto identity = process_tracker_.classify_pid(pid);
+    const auto [identity, pending] = process_tracker_.resolve_pid(pid);
     if (identity.has_value()) {
         out_creation_time = identity->creation_time_100ns;
         out_profile = identity->profile;
         return FlowClassification::Discord;
     }
-    return FlowClassification::NonDiscord;
+    return pending ? FlowClassification::Unknown : FlowClassification::NonDiscord;
+}
+
+void FlowTracker::settle_if_resolved(uint32_t pid, FlowClassification recorded) {
+    if (recorded != FlowClassification::Unknown) {
+        return;
+    }
+    uint64_t creation_time = 0;
+    Profile profile = Profile::Discord;
+    const auto now_known = resolve_pid_classification(pid, creation_time, profile);
+    if (now_known != FlowClassification::Unknown) {
+        on_process_resolved(
+            pid, creation_time,
+            now_known == FlowClassification::Discord ? std::optional(profile) : std::nullopt);
+    }
+}
+
+void FlowTracker::on_process_resolved(
+    uint32_t pid,
+    uint64_t creation_time,
+    std::optional<Profile> profile) {
+    const auto settle = [&](auto& record) {
+        if (record.pid != pid || record.classification != FlowClassification::Unknown) {
+            return;
+        }
+        record.classification =
+            profile ? FlowClassification::Discord : FlowClassification::NonDiscord;
+        record.profile = profile.value_or(Profile::Discord);
+        record.process_creation_time = creation_time;
+    };
+    {
+        std::unique_lock lock(flow_mutex_);
+        for (auto& [key, record] : flows_) {
+            settle(record);
+        }
+        for (auto& [key, entry] : partial_connects_) {
+            settle(entry);
+        }
+        for (auto& [port, owners] : udp_port_bindings_) {
+            for (auto& owner : owners) {
+                settle(owner);
+            }
+        }
+    }
+    notify_pending_for_flow();
 }
 
 void FlowTracker::upsert_flow_locked(
@@ -132,10 +189,12 @@ void FlowTracker::upsert_flow_locked(
     } else {
         // Protect verified target flows from spurious kernel (System PID <= 4) or
         // self-injection (engine PID after WinDivertSend segment injection) overwrites.
-        if (it->second.classification == FlowClassification::Discord &&
-            classification != FlowClassification::Discord) {
-            if (pid <= 4 || pid == GetCurrentProcessId() ||
-                process_tracker_.is_discord_pid(it->second.pid)) {
+        // The same applies while the owner is still being checked.
+        const bool spurious = pid <= 4 || pid == GetCurrentProcessId();
+        if ((it->second.classification == FlowClassification::Unknown && spurious) ||
+            (it->second.classification == FlowClassification::Discord &&
+             classification != FlowClassification::Discord)) {
+            if (spurious || process_tracker_.is_discord_pid(it->second.pid)) {
                 if (endpoint_id != 0 && it->second.endpoint_id == 0) {
                     it->second.endpoint_id = endpoint_id;
                 }
@@ -185,6 +244,7 @@ void FlowTracker::on_socket_connect_or_accept(
         }
     }
 
+    settle_if_resolved(pid, cls);
     notify_pending_for_flow();
 }
 
@@ -222,6 +282,7 @@ void FlowTracker::on_socket_bind(
         }
     }
 
+    settle_if_resolved(pid, cls);
     notify_pending_for_flow();
 }
 
@@ -280,6 +341,7 @@ void FlowTracker::on_flow_established(
         partial_connects_.erase(pk);
     }
 
+    settle_if_resolved(pid, cls);
     notify_pending_for_flow();
 }
 
@@ -299,7 +361,7 @@ std::optional<FlowClassification> FlowTracker::lookup_classification_locked(
     // 1. Exact 5-tuple lookup
     const auto it = flows_.find(key);
     if (it != flows_.end()) {
-        return it->second.classification;
+        return usable_classification(it->second.classification, key.protocol);
     }
 
     // 2. Partial connect lookup (when SOCKET_CONNECT had wildcard local address)
@@ -307,7 +369,7 @@ std::optional<FlowClassification> FlowTracker::lookup_classification_locked(
     const auto pit = partial_connects_.find(pk);
     if (pit != partial_connects_.end()) {
         if ((now - pit->second.created_at) <= std::chrono::seconds(10)) {
-            return pit->second.classification;
+            return usable_classification(pit->second.classification, key.protocol);
         }
     }
 
@@ -411,6 +473,10 @@ FlowClassification FlowTracker::classify_and_account_packet(
     if (it == flows_.end()) {
         return FlowClassification::Unknown;
     }
+    const auto classification = usable_classification(it->second.classification, key.protocol);
+    if (!classification.has_value()) {
+        return FlowClassification::Unknown;
+    }
 
     it->second.last_seen = now;
     if (outbound) {
@@ -421,7 +487,7 @@ FlowClassification FlowTracker::classify_and_account_packet(
         it->second.bytes_in += packet_bytes_len;
     }
 
-    if (it->second.classification == FlowClassification::Discord) {
+    if (*classification == FlowClassification::Discord) {
         packets_discord_seen_.fetch_add(1, std::memory_order_relaxed);
         if (outbound) {
             bytes_discord_out_.fetch_add(packet_bytes_len, std::memory_order_relaxed);
@@ -633,6 +699,18 @@ void FlowTracker::record_discord_tls_hello(const FlowKey& key) {
     }
 }
 
+void FlowTracker::record_modified(const FlowKey& key, Profile profile) {
+    std::unique_lock lock(flow_mutex_);
+    const auto it = flows_.find(key);
+    if (it != flows_.end()) {
+        if (it->second.modified) {
+            return;
+        }
+        it->second.modified = true;
+    }
+    modified_connections_[static_cast<std::size_t>(profile)].fetch_add(1, std::memory_order_relaxed);
+}
+
 void FlowTracker::seed_existing_connections() {
     const TimePoint now = SteadyClock::now();
 
@@ -667,9 +745,12 @@ void FlowTracker::seed_existing_connections() {
                         WinDivertHelperNtohs(static_cast<UINT16>(row.dwRemotePort));
                     key.protocol = static_cast<uint8_t>(Protocol::Tcp);
 
-                    std::unique_lock lock(flow_mutex_);
-                    upsert_flow_locked(
-                        key, row.dwOwningPid, ctime, 0, cls, profile, FlowSource::IpHelperSeed, now);
+                    {
+                        std::unique_lock lock(flow_mutex_);
+                        upsert_flow_locked(
+                            key, row.dwOwningPid, ctime, 0, cls, profile, FlowSource::IpHelperSeed, now);
+                    }
+                    settle_if_resolved(row.dwOwningPid, cls);
                 }
                 break;
             }
@@ -715,9 +796,12 @@ void FlowTracker::seed_existing_connections() {
                         WinDivertHelperNtohs(static_cast<UINT16>(row.dwRemotePort));
                     key.protocol = static_cast<uint8_t>(Protocol::Tcp);
 
-                    std::unique_lock lock(flow_mutex_);
-                    upsert_flow_locked(
-                        key, row.dwOwningPid, ctime, 0, cls, profile, FlowSource::IpHelperSeed, now);
+                    {
+                        std::unique_lock lock(flow_mutex_);
+                        upsert_flow_locked(
+                            key, row.dwOwningPid, ctime, 0, cls, profile, FlowSource::IpHelperSeed, now);
+                    }
+                    settle_if_resolved(row.dwOwningPid, cls);
                 }
                 break;
             }
@@ -811,6 +895,14 @@ std::vector<FlowRecord> FlowTracker::active_discord_flows() const {
 
 void FlowTracker::populate_stats(EngineStatsSnapshot& out_stats) const {
     out_stats.active_discord_processes = process_tracker_.active_discord_count();
+    const auto process_counts = process_tracker_.active_counts();
+    for (std::size_t i = 0; i < kProfileCount; ++i) {
+        out_stats.profiles[i].processes = process_counts[i];
+        out_stats.profiles[i].tcp_flows = 0;
+        out_stats.profiles[i].udp_flows = 0;
+        out_stats.profiles[i].modified_connections =
+            modified_connections_[i].load(std::memory_order_relaxed);
+    }
 
     uint32_t discord_flows = 0;
     uint32_t discord_tcp = 0;
@@ -824,10 +916,13 @@ void FlowTracker::populate_stats(EngineStatsSnapshot& out_stats) const {
         for (const auto& [key, rec] : flows_) {
             if (rec.classification == FlowClassification::Discord) {
                 ++discord_flows;
+                auto& by_profile = out_stats.profiles[static_cast<std::size_t>(rec.profile)];
                 if (key.protocol == static_cast<uint8_t>(Protocol::Tcp)) {
                     ++discord_tcp;
+                    ++by_profile.tcp_flows;
                 } else if (key.protocol == static_cast<uint8_t>(Protocol::Udp)) {
                     ++discord_udp;
+                    ++by_profile.udp_flows;
                 }
                 if (key.is_ipv6()) {
                     ++discord_v6;

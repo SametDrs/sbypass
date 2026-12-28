@@ -178,11 +178,12 @@ SignatureResult SignatureVerifier::verify_file(const std::wstring& file_path) co
 
 SignatureResult SignatureVerifier::verify_file_uncached(
     const std::wstring& file_path,
-    const std::wstring& required_signer) {
+    const std::wstring& required_signer,
+    void* file) {
     WINTRUST_FILE_INFO file_info{};
     file_info.cbStruct = sizeof(WINTRUST_FILE_INFO);
     file_info.pcwszFilePath = file_path.c_str();
-    file_info.hFile = nullptr;
+    file_info.hFile = static_cast<HANDLE>(file);
     file_info.pgKnownSubject = nullptr;
 
     WINTRUST_DATA trust_data{};
@@ -215,6 +216,10 @@ SignatureResult SignatureVerifier::verify_file_uncached(
     }
 
     return res;
+}
+
+SignatureResult SignatureVerifier::verify_open_file(void* file, const std::wstring& path) {
+    return verify_file_uncached(path, L"", file);
 }
 
 std::size_t SignatureVerifier::cache_size() const {

@@ -23,6 +23,12 @@ public:
     // Results are cached by (normalized_path, file_size, last_write_time).
     [[nodiscard]] SignatureResult verify_file(const std::wstring& file_path) const;
 
+    // Checks an already open file, without the cache and without a required signer. The
+    // caller keeps `path` from pointing to another file during the call.
+    [[nodiscard]] static SignatureResult verify_open_file(
+        void* file,
+        const std::wstring& path);
+
     [[nodiscard]] const std::wstring& required_signer() const noexcept {
         return required_signer_;
     }
@@ -39,7 +45,8 @@ private:
 
     [[nodiscard]] static SignatureResult verify_file_uncached(
         const std::wstring& file_path,
-        const std::wstring& required_signer);
+        const std::wstring& required_signer,
+        void* file = nullptr);
 
     std::wstring required_signer_;
     mutable std::shared_mutex mutex_;

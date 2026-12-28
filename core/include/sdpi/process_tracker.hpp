@@ -1,10 +1,14 @@
 ﻿#pragma once
 
+#include "sdpi/custom_apps.hpp"
 #include "sdpi/signature_verifier.hpp"
 #include "sdpi/target_profiles.hpp"
 #include "sdpi/types.hpp"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -47,6 +51,7 @@ struct ProcessTrackerConfig {
     bool verify_signature{true};
     bool discover_all_user_profiles{true};
     ProfileSet enabled_profiles{profile_bit(Profile::Discord)};
+    std::vector<CustomApp> custom_apps{}; // Always verified, whatever verify_signature says
 
     [[nodiscard]] ProfileSet eligible_profiles() const noexcept {
         // Only the legacy Discord profile supports running without verification.
@@ -55,8 +60,19 @@ struct ProcessTrackerConfig {
     }
 };
 
+struct PidResolution {
+    std::optional<ProcessIdentity> identity{};
+    // The process may be a custom application, but its file is still being checked.
+    // The callback of start_custom_apps() reports the result.
+    bool pending{false};
+};
+
 class ProcessTracker {
 public:
+    // `profile` is empty if the process is not a target.
+    using CustomResolvedCallback = std::function<void(
+        uint32_t pid, uint64_t creation_time_100ns, std::optional<Profile> profile)>;
+
     explicit ProcessTracker(ProcessTrackerConfig config = {}, EngineLog* log = nullptr);
     ~ProcessTracker();
 
@@ -66,6 +82,19 @@ public:
     // Pre-warms Authenticode signature cache for installed Discord executables so
     // cold-start launch detection completes in microseconds without WinVerifyTrust lag.
     void prewarm_signatures();
+
+    // Starts checking custom applications in the background. Until then, and after
+    // stop_custom_apps(), their untracked processes are not targets. The callback runs
+    // without a lock held and never after stop_custom_apps() returns. False if the
+    // thread cannot be created.
+    [[nodiscard]] bool start_custom_apps(CustomResolvedCallback on_resolved);
+    void stop_custom_apps();
+    // In entry order.
+    [[nodiscard]] std::vector<CustomAppStatus> custom_app_statuses() const;
+
+    // The desktop app itself is never a custom application: apart from its registered
+    // connection tests, its traffic is not touched.
+    void set_ui_pid(uint32_t pid) noexcept { ui_pid_.store(pid, std::memory_order_release); }
 
     // Performs a full process snapshot scan, registers newly discovered Discord
     // processes, removes exited ones, and returns PIDs that exited since last check.
@@ -79,11 +108,14 @@ public:
     // Returns ProcessIdentity if and only if `pid` is currently alive and verified
     // as a genuine Discord process.
     [[nodiscard]] std::optional<ProcessIdentity> classify_pid(uint32_t pid);
+    // Same, but tells an unfinished check from a process that is not a target.
+    [[nodiscard]] PidResolution resolve_pid(uint32_t pid);
 
     [[nodiscard]] bool is_discord_pid(uint32_t pid);
 
     [[nodiscard]] std::vector<ProcessIdentity> active_discord_processes() const;
     [[nodiscard]] uint32_t active_discord_count() const;
+    [[nodiscard]] std::array<uint32_t, kProfileCount> active_counts() const; // By Profile
     [[nodiscard]] const std::vector<std::wstring>& normalized_roots() const noexcept {
         return normalized_roots_;
     }
@@ -115,6 +147,9 @@ private:
         const std::wstring& exe_path,
         const std::wstring& signer_subject) const;
 
+    void finish_custom_request(CustomAppRequest&& request, CustomAppVerdict verdict);
+    void remember_non_target_locked(uint32_t pid, uint64_t creation_time);
+
     static void close_handle_safe(void*& h) noexcept;
 
     ProcessTrackerConfig config_;
@@ -125,6 +160,12 @@ private:
     mutable std::shared_mutex mutex_;
     std::unordered_map<uint32_t, TrackedProcess> discord_procs_;
     std::unordered_map<uint32_t, NegativeEntry> non_discord_cache_;
+
+    std::unordered_set<uint32_t> pending_custom_; // Requests at custom_apps_
+
+    std::atomic<uint32_t> ui_pid_{0};
+    CustomResolvedCallback on_custom_resolved_;
+    CustomAppVerifier custom_apps_;
 
     mutable std::mutex mismatch_log_mutex_;
     mutable std::unordered_set<std::wstring> logged_signer_mismatches_;

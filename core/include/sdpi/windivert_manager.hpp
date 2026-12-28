@@ -73,6 +73,7 @@ public:
     [[nodiscard]] EngineStatsSnapshot snapshot_stats() const;
     [[nodiscard]] std::vector<ProcessIdentity> active_discord_processes() const;
     [[nodiscard]] std::vector<FlowRecord> active_discord_flows() const;
+    [[nodiscard]] std::vector<CustomAppStatus> custom_app_statuses() const;
 
     // Resets active network connections owned strictly by verified Discord processes
     // (deletes IPv4 TCP TCBs via SetTcpEntry and recycles Discord's out-of-process

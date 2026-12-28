@@ -284,7 +284,8 @@ bool ProcessTracker::is_path_under_roots(
 ProcessTracker::ProcessTracker(ProcessTrackerConfig config, EngineLog* log)
     : config_(std::move(config)),
       log_(log),
-      verifier_(L"") {
+      verifier_(L""),
+      custom_apps_(config_.custom_apps, log) {
     for (const auto& r : config_.install_roots) {
         add_unique_root(normalized_roots_, r);
     }
@@ -310,6 +311,7 @@ ProcessTracker::ProcessTracker(ProcessTrackerConfig config, EngineLog* log)
 }
 
 ProcessTracker::~ProcessTracker() {
+    stop_custom_apps();
     std::unique_lock lock(mutex_);
     for (auto& [pid, tracked] : discord_procs_) {
         close_handle_safe(tracked.sync_handle);
@@ -322,6 +324,78 @@ void ProcessTracker::close_handle_safe(void*& h) noexcept {
         CloseHandle(static_cast<HANDLE>(h));
         h = nullptr;
     }
+}
+
+bool ProcessTracker::start_custom_apps(CustomResolvedCallback on_resolved) {
+    stop_custom_apps();
+    on_custom_resolved_ = std::move(on_resolved);
+    return custom_apps_.start([this](CustomAppRequest&& request, CustomAppVerdict verdict) {
+        finish_custom_request(std::move(request), verdict);
+    });
+}
+
+void ProcessTracker::stop_custom_apps() {
+    custom_apps_.stop();
+    // The verifier accepts no more requests, so nothing can become pending again.
+    std::unique_lock lock(mutex_);
+    pending_custom_.clear();
+}
+
+void ProcessTracker::finish_custom_request(CustomAppRequest&& request, CustomAppVerdict verdict) {
+    const bool matches = verdict == CustomAppVerdict::Match;
+    {
+        std::unique_lock lock(mutex_);
+        pending_custom_.erase(request.pid);
+        if (matches) {
+            const CustomApp& app = custom_apps_.app(request.app);
+            ProcessIdentity identity{};
+            identity.pid = request.pid;
+            identity.creation_time_100ns = request.creation_time_100ns;
+            identity.exe_path = std::move(request.image_path);
+            identity.signer_name = app.signer;
+            identity.signature_valid = app.is_signed;
+            identity.profile = Profile::Custom;
+            identity.role = ProcessRole::Main;
+            // Windows does not let anyone change the file of a running process, so the
+            // process stays a target even if another file takes over the path later.
+            auto& tracked = discord_procs_[request.pid];
+            close_handle_safe(tracked.sync_handle);
+            tracked.identity = std::move(identity);
+            tracked.sync_handle = request.process.release();
+        } else if (verdict == CustomAppVerdict::Mismatch) {
+            remember_non_target_locked(request.pid, request.creation_time_100ns);
+        }
+        // Unknown is not remembered; the next event or scan asks again.
+    }
+    if (on_custom_resolved_) {
+        on_custom_resolved_(request.pid, request.creation_time_100ns,
+                            matches ? std::optional(Profile::Custom) : std::nullopt);
+    }
+}
+
+void ProcessTracker::remember_non_target_locked(uint32_t pid, uint64_t creation_time) {
+    if (non_discord_cache_.size() >= 2048) {
+        non_discord_cache_.clear();
+    }
+    non_discord_cache_[pid] = NegativeEntry{creation_time, SteadyClock::now()};
+}
+
+std::vector<CustomAppStatus> ProcessTracker::custom_app_statuses() const {
+    auto result = custom_apps_.file_states();
+    if (result.empty()) {
+        return result;
+    }
+    // Any profile: an enabled built-in profile takes precedence for the same file.
+    const auto processes = active_discord_processes();
+    for (auto& status : result) {
+        if (status.state == CustomAppState::NotRunning &&
+            std::any_of(processes.begin(), processes.end(), [&](const ProcessIdentity& process) {
+                return same_app_path(process.exe_path, status.path);
+            })) {
+            status.state = CustomAppState::Active;
+        }
+    }
+    return result;
 }
 
 void ProcessTracker::log_signer_mismatch_once(
@@ -502,8 +576,12 @@ std::vector<uint32_t> ProcessTracker::scan_and_reap() {
 }
 
 std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
+    return resolve_pid(pid).identity;
+}
+
+PidResolution ProcessTracker::resolve_pid(uint32_t pid) {
     if (pid <= 4) {
-        return std::nullopt;
+        return {};
     }
 
     // 1. Fast positive check on already-tracked Discord process.
@@ -512,8 +590,12 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
         const auto it = discord_procs_.find(pid);
         if (it != discord_procs_.end()) {
             if (!is_handle_exited(static_cast<HANDLE>(it->second.sync_handle))) {
-                return it->second.identity;
+                return {it->second.identity};
             }
+        }
+        // The request holds a process handle, so this is still the same process.
+        if (pending_custom_.contains(pid)) {
+            return {std::nullopt, true};
         }
     }
 
@@ -526,7 +608,7 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
         // Fallback without SYNCHRONIZE in case of protected non-Discord system processes.
         h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
         if (h == nullptr) {
-            return std::nullopt;
+            return {};
         }
     }
 
@@ -534,7 +616,7 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
     uint64_t creation_time = 0;
     if (!query_process_details(h, exe_path, creation_time)) {
         CloseHandle(h);
-        return std::nullopt;
+        return {};
     }
 
     // 3. Check negative cache keyed by (pid, exact creation_time) so PID reuse
@@ -545,7 +627,7 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
         if (neg_it != non_discord_cache_.end() &&
             neg_it->second.creation_time_100ns == creation_time) {
             CloseHandle(h);
-            return std::nullopt;
+            return {};
         }
     }
 
@@ -553,13 +635,31 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
     SignatureResult sig{};
     const auto matched_profile = matches_discord_binary_unlocked(exe_path, sig);
     if (!matched_profile.has_value()) {
-        CloseHandle(h);
-        std::unique_lock lock(mutex_);
-        if (non_discord_cache_.size() >= 2048) {
-            non_discord_cache_.clear();
+        const auto custom_app = pid == ui_pid_.load(std::memory_order_acquire)
+            ? std::nullopt : custom_apps_.find(exe_path);
+        if (!custom_app.has_value()) {
+            CloseHandle(h);
+            std::unique_lock lock(mutex_);
+            remember_non_target_locked(pid, creation_time);
+            return {};
         }
-        non_discord_cache_[pid] = NegativeEntry{creation_time, SteadyClock::now()};
-        return std::nullopt;
+        // Only the path matches so far. The file is checked on another thread, because
+        // this one also handles the events of all other processes.
+        CustomAppRequest request{pid, creation_time, *custom_app, std::move(exe_path), UniqueHandle(h)};
+        std::unique_lock lock(mutex_);
+        const auto tracked = discord_procs_.find(pid);
+        if (tracked != discord_procs_.end() &&
+            tracked->second.identity.creation_time_100ns == creation_time) {
+            return {tracked->second.identity}; // Another thread was faster.
+        }
+        if (!pending_custom_.insert(pid).second) {
+            return {std::nullopt, true};
+        }
+        if (!custom_apps_.submit(std::move(request))) {
+            pending_custom_.erase(pid);
+            return {};
+        }
+        return {std::nullopt, true};
     }
 
     // 5. Verified target process!
@@ -581,7 +681,7 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
         if (!is_handle_exited(static_cast<HANDLE>(existing->second.sync_handle)) &&
             existing->second.identity.creation_time_100ns == creation_time) {
             CloseHandle(h);
-            return existing->second.identity;
+            return {existing->second.identity};
         }
         close_handle_safe(existing->second.sync_handle);
         discord_procs_.erase(existing);
@@ -589,7 +689,7 @@ std::optional<ProcessIdentity> ProcessTracker::classify_pid(uint32_t pid) {
 
     non_discord_cache_.erase(pid);
     discord_procs_[pid] = TrackedProcess{identity, h};
-    return identity;
+    return {identity};
 }
 
 bool ProcessTracker::is_discord_pid(uint32_t pid) {
@@ -606,6 +706,17 @@ std::vector<ProcessIdentity> ProcessTracker::active_discord_processes() const {
         }
     }
     return result;
+}
+
+std::array<uint32_t, kProfileCount> ProcessTracker::active_counts() const {
+    std::array<uint32_t, kProfileCount> counts{};
+    std::shared_lock lock(mutex_);
+    for (const auto& [pid, tracked] : discord_procs_) {
+        if (!is_handle_exited(static_cast<HANDLE>(tracked.sync_handle))) {
+            ++counts[static_cast<std::size_t>(tracked.identity.profile)];
+        }
+    }
+    return counts;
 }
 
 uint32_t ProcessTracker::active_discord_count() const {

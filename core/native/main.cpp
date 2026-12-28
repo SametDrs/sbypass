@@ -7,6 +7,7 @@
 
 #include <windows.h>
 
+#include "sdpi/custom_apps.hpp"
 #include "sdpi/engine_log.hpp"
 #include "sdpi/flow_tracker.hpp"
 #include "sdpi/ipc_server.hpp"
@@ -81,6 +82,9 @@ void print_usage() {
         << "Kullanim:\n"
         << "  sbypass-engine.exe --check-processes\n"
         << "      Yonetici izni gerektirmeden Discord sureclerini ve imzalarini tarar.\n\n"
+        << "  sbypass-engine.exe --inspect-app <tam yol>\n"
+        << "      Bir uygulamanin yolunu, imzacisini ve SHA-256 ozetini JSON olarak yazar.\n"
+        << "      Surucuyu ve diger secenekleri kullanmaz.\n\n"
         << "  sbypass-engine.exe --observe-sniff [--duration <0..3600>]\n"
         << "      Pasif gozlem modu (SNIFF | RECV_ONLY). Hicbir paketi degistirmez.\n\n"
         << "  sbypass-engine.exe --observe-divert [--duration <0..3600>]\n"
@@ -102,6 +106,9 @@ void print_usage() {
         << "        --discord-quic <disable|observe>     Discord UDP 443 QUIC politikasi (varsayilan: disable)\n"
         << "        --reset-discord-on-stop              Durduruldugunda acik Discord baglantilarini sifirla\n"
         << "        --profiles <csv>                Hedef profiller: discord,roblox,browsers (varsayilan: discord)\n"
+        << "        --custom-signed <yol> <imzaci>  Kullanici uygulamasi (imzali), en cok 16 uygulama\n"
+        << "        --custom-hash <yol> <sha256>    Kullanici uygulamasi (imzasiz), en cok 16 uygulama\n"
+        << "                                        Yalnizca Discord ve Roblox alan adlarina uygulanir\n"
         << "        --no-ipv6                            IPv6 kapsamini kapat\n"
         << "        --no-dns-fix                         Discord alan adlari icin DNS duzeltmesini kapat\n";
 }
@@ -171,6 +178,15 @@ int run_check_processes(discorddpi::ProfileSet enabled_profiles, const std::file
 
 int wmain(int argc, wchar_t* wide_argv[]) {
     SetConsoleOutputCP(CP_UTF8);
+    if (argc >= 2 && std::wstring_view(wide_argv[1]) == L"--inspect-app") {
+        if (argc != 3) {
+            std::cerr << "HATA: --inspect-app yalnizca bir dosya yolu bekliyor.\n";
+            return 2;
+        }
+        const auto inspection = discorddpi::inspect_app(wide_argv[2]);
+        std::cout << discorddpi::app_inspection_json(inspection) << std::endl;
+        return inspection.error == discorddpi::AppFileError::None ? 0 : 1;
+    }
     std::vector<std::string> argv;
     for (int i = 0; i < argc; ++i) {
         argv.push_back(wide_to_utf8(wide_argv[i]));
@@ -187,6 +203,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
     bool quiet_console = false;
     bool cli_reset_discord_on_stop = false;
     discorddpi::ProfileSet enabled_profiles = discorddpi::profile_bit(discorddpi::Profile::Discord);
+    std::vector<discorddpi::CustomAppSpec> custom_specs;
     std::string pipe_token = "sbypass.Engine";
     std::wstring client_sid;
 
@@ -268,6 +285,14 @@ int wmain(int argc, wchar_t* wide_argv[]) {
                 return 2;
             }
             enabled_profiles = *parsed_profiles;
+        } else if (arg == "--custom-signed" || arg == "--custom-hash") {
+            if (i + 2 >= argc) {
+                std::cerr << "HATA: " << arg << " bir yol ve bir dogrulama degeri bekliyor.\n";
+                return 2;
+            }
+            // Taken from the original arguments, because UTF-8 cannot hold every path.
+            custom_specs.push_back({wide_argv[i + 1], arg == "--custom-signed", wide_argv[i + 2]});
+            i += 2;
         } else if (arg == "--no-ipv6") {
             enable_ipv6 = false;
         } else if (arg == "--no-dns-fix") {
@@ -364,6 +389,18 @@ int wmain(int argc, wchar_t* wide_argv[]) {
         return (cmd == CliCommand::Help) ? 0 : 2;
     }
 
+    auto custom_apps = discorddpi::parse_custom_apps(custom_specs);
+    if (!custom_apps.has_value()) {
+        std::cerr << "HATA: En cok " << discorddpi::kMaxCustomApps << " kullanici uygulamasi eklenebilir.\n";
+        return 2;
+    }
+    // The entries decide whether the custom profile is on. An invalid entry is only
+    // reported in get_status, so that it does not stop the other profiles.
+    constexpr auto custom_bit = discorddpi::profile_bit(discorddpi::Profile::Custom);
+    enabled_profiles = static_cast<discorddpi::ProfileSet>(
+        discorddpi::has_valid_custom_app(*custom_apps) ? enabled_profiles | custom_bit
+                                                       : enabled_profiles & ~custom_bit);
+
     if (cmd == CliCommand::CheckProcesses) {
         return run_check_processes(enabled_profiles, log_path);
     }
@@ -399,6 +436,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
     }
     cfg.enable_ipv6 = enable_ipv6;
     cfg.process_config.enabled_profiles = enabled_profiles;
+    cfg.process_config.custom_apps = std::move(*custom_apps);
     cfg.dns_fix = dns_fix;
     cfg.dpi_config = dpi_cfg;
     cfg.log_path = log_path;
@@ -407,7 +445,11 @@ int wmain(int argc, wchar_t* wide_argv[]) {
             if (i > 1) {
                 cfg.start_args += ' ';
             }
-            const bool redact = argv[i - 1] == "--pipe-name" || argv[i - 1] == "--client-sid";
+            const auto is_custom = [&](int index) {
+                return argv[index] == "--custom-signed" || argv[index] == "--custom-hash";
+            };
+            const bool redact = argv[i - 1] == "--pipe-name" || argv[i - 1] == "--client-sid" ||
+                                is_custom(i - 1) || (i > 1 && is_custom(i - 2));
             cfg.start_args += discorddpi::quote_log_field(redact ? "<redacted>" : argv[i]);
         }
     }
@@ -473,6 +515,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
                 p.stats = engine.snapshot_stats();
                 p.processes = engine.active_discord_processes();
                 p.flows = engine.active_discord_flows();
+                p.custom_apps = engine.custom_app_statuses();
                 p.last_warning = watchdog_warning;
                 return p;
             },

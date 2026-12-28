@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "sdpi/custom_apps.hpp"
 #include "sdpi/dpi_engine.hpp"
 #include "sdpi/probe_registry.hpp"
 #include "sdpi/types.hpp"
@@ -26,9 +27,13 @@ struct IpcStatusPayload {
     EngineStatsSnapshot stats{};
     std::vector<ProcessIdentity> processes{};
     std::vector<FlowRecord> flows{};
+    std::vector<CustomAppStatus> custom_apps{};
     std::string last_warning{};
     std::string last_error{};
 };
+
+// One-line JSON printed by --inspect-app.
+[[nodiscard]] std::string app_inspection_json(const AppInspection& inspection);
 
 struct IpcConfigUpdate {
     std::optional<bool> tcp_enabled{};

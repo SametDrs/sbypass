@@ -134,6 +134,20 @@ bool matches_any_domain(
 
 } // namespace
 
+const char* profile_name(Profile p) noexcept {
+    switch (p) {
+    case Profile::Discord:
+        return "discord";
+    case Profile::Roblox:
+        return "roblox";
+    case Profile::Browser:
+        return "browsers";
+    case Profile::Custom:
+        return "custom";
+    }
+    return "";
+}
+
 std::optional<ProfileSet> parse_profiles(std::string_view csv) noexcept {
     if (csv.empty()) {
         return ProfileSet{0};
@@ -153,6 +167,8 @@ std::optional<ProfileSet> parse_profiles(std::string_view csv) noexcept {
             result = static_cast<ProfileSet>(result | profile_bit(Profile::Roblox));
         } else if (token == "browsers") {
             result = static_cast<ProfileSet>(result | profile_bit(Profile::Browser));
+        } else if (token == "custom") {
+            result = static_cast<ProfileSet>(result | profile_bit(Profile::Custom));
         } else {
             return std::nullopt;
         }
@@ -206,6 +222,8 @@ bool signer_allowed(Profile p, std::wstring_view subject) noexcept {
             }
         }
         return false;
+    case Profile::Custom:
+        return false; // The signer belongs to the entry, not to the profile.
     }
     return false;
 }
@@ -226,6 +244,8 @@ bool signer_allowed_for_exe(
             }
         }
         return false;
+    case Profile::Custom:
+        return false;
     }
     return false;
 }
@@ -233,6 +253,10 @@ bool signer_allowed_for_exe(
 bool domain_in_profiles(std::string_view wire_name, ProfileSet enabled) noexcept {
     if (wire_name.size() <= 1 || wire_name.size() > 255 || enabled == 0) {
         return false;
+    }
+    if ((enabled & profile_bit(Profile::Custom)) != 0) {
+        enabled = static_cast<ProfileSet>(
+            enabled | profile_bit(Profile::Discord) | profile_bit(Profile::Roblox));
     }
     if ((enabled & profile_bit(Profile::Discord)) != 0 &&
         matches_any_domain(wire_name, kDiscordDomains)) {
@@ -275,7 +299,7 @@ bool sni_in_profile(Profile profile, std::string_view sni) noexcept {
 
 std::string_view sni_for_log(Profile profile, std::string_view sni) noexcept {
     constexpr std::string_view hidden = "<hidden>";
-    if (profile != Profile::Discord && profile != Profile::Roblox) {
+    if (profile == Profile::Browser) {
         return hidden;
     }
     if (sni.empty()) {
@@ -290,6 +314,8 @@ bool profile_drops_quic(Profile p) noexcept {
     case Profile::Roblox:
     case Profile::Browser:
         return true;
+    case Profile::Custom:
+        return false; // The destination name is not known, so nothing may be dropped.
     }
     return false;
 }

@@ -3,6 +3,7 @@
 #include "sdpi/process_tracker.hpp"
 #include "sdpi/types.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -82,6 +83,13 @@ public:
         uint32_t pid,
         uint64_t endpoint_id);
 
+    // Called once the check of a custom application has finished. Decides the flows that
+    // were recorded as Unknown because of it.
+    void on_process_resolved(
+        uint32_t pid,
+        uint64_t creation_time,
+        std::optional<Profile> profile);
+
     // Looks up packet classification and updates counters if known.
     [[nodiscard]] FlowClassification classify_and_account_packet(
         const FlowKey& key,
@@ -103,6 +111,8 @@ public:
     [[nodiscard]] std::optional<uint32_t> discord_tls_pid(const FlowKey& key) const;
     [[nodiscard]] std::optional<Profile> flow_profile(const FlowKey& key) const;
     void record_discord_tls_hello(const FlowKey& key);
+    // Counts a connection once, however many of its packets are changed.
+    void record_modified(const FlowKey& key, Profile profile);
 
     [[nodiscard]] std::vector<FlowRecord> active_discord_flows() const;
     void populate_stats(EngineStatsSnapshot& out_stats) const;
@@ -146,10 +156,15 @@ private:
         Profile profile{Profile::Discord};
     };
 
+    // Unknown means that a custom application is still being checked.
     [[nodiscard]] FlowClassification resolve_pid_classification(
         uint32_t pid,
         uint64_t& out_creation_time,
         Profile& out_profile) const;
+
+    // Call without a lock after recording something with this classification. If the check
+    // finished in between, on_process_resolved() missed the new record.
+    void settle_if_resolved(uint32_t pid, FlowClassification recorded);
 
     void upsert_flow_locked(
         const FlowKey& key,
@@ -183,6 +198,7 @@ private:
     std::atomic<uint64_t> packets_non_discord_passthrough_{0};
     std::atomic<uint64_t> bytes_discord_out_{0};
     std::atomic<uint64_t> bytes_discord_in_{0};
+    std::array<std::atomic<uint64_t>, kProfileCount> modified_connections_{};
 
     std::atomic<uint64_t> pending_enqueued_{0};
     std::atomic<uint64_t> pending_hit_discord_{0};

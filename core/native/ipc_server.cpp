@@ -567,6 +567,34 @@ std::string serialize_status_json(const IpcStatusPayload& p) {
             << ",\"bytes_out\":" << fl.bytes_out
             << ",\"bytes_in\":" << fl.bytes_in << "}";
     }
+    oss << "]";
+
+    oss << ",\"profiles\":{";
+    for (std::size_t i = 0; i < kProfileCount; ++i) {
+        const auto profile = static_cast<Profile>(i);
+        const auto& counts = s.profiles[i];
+        oss << (i > 0 ? "," : "") << "\"" << profile_name(profile) << "\":{"
+            << "\"processes\":" << counts.processes
+            << ",\"tcp_flows\":" << counts.tcp_flows
+            << ",\"udp_flows\":" << counts.udp_flows
+            << ",\"modified_connections\":" << counts.modified_connections;
+        if (profile == Profile::Discord || profile == Profile::Roblox) {
+            oss << ",\"dns_fixes\":" << counts.dns_fixes;
+        }
+        oss << "}";
+    }
+    oss << "},\"custom_apps\":[";
+    for (std::size_t i = 0; i < p.custom_apps.size(); ++i) {
+        const auto& app = p.custom_apps[i];
+        oss << (i > 0 ? "," : "")
+            << "{\"path\":\"" << json_escape(wide_to_utf8(app.path)) << "\""
+            << ",\"state\":\"" << to_string(app.state) << "\",\"detail\":";
+        if (app.detail == AppFileError::None) {
+            oss << "null}";
+        } else {
+            oss << "\"" << to_string(app.detail) << "\"}";
+        }
+    }
     oss << "]}";
     return oss.str();
 }
@@ -629,6 +657,23 @@ bool write_all_overlapped(
 }
 
 } // namespace
+
+std::string app_inspection_json(const AppInspection& inspection) {
+    if (inspection.error != AppFileError::None) {
+        return std::string("{\"ok\":false,\"error\":\"") + to_string(inspection.error) + "\"}";
+    }
+    constexpr char kHex[] = "0123456789abcdef";
+    std::string sha256;
+    for (const uint8_t byte : inspection.sha256) {
+        sha256 += kHex[byte >> 4];
+        sha256 += kHex[byte & 0x0f];
+    }
+    return "{\"ok\":true,\"path\":\"" + json_escape(wide_to_utf8(inspection.path)) +
+           "\",\"signed\":" + (inspection.is_signed ? "true" : "false") + ",\"signer\":" +
+           (inspection.is_signed
+                ? "\"" + json_escape(wide_to_utf8(inspection.signer)) + "\"" : "null") +
+           ",\"sha256\":\"" + sha256 + "\"}";
+}
 
 IpcServer::IpcServer(
     IpcServerConfig config,

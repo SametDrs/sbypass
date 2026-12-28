@@ -97,6 +97,7 @@ bool WinDivertManager::dns_fix_enabled() const noexcept {
 
 void WinDivertManager::set_ui_pid(uint32_t pid) {
     probes_.set_ui_pid(pid);
+    process_tracker_.set_ui_pid(pid);
 }
 
 ProbeRegistration WinDivertManager::register_probe(const ProbeRequest& request) {
@@ -202,12 +203,21 @@ EngineStartResult WinDivertManager::start() {
 
     // Step 1: Pre-warm Authenticode signature cache on installed Discord binaries and
     // discover currently running Discord processes before opening WinDivert listeners.
+    // Files of custom applications are checked in the background from here on.
+    if (!process_tracker_.start_custom_apps(
+            [this](uint32_t pid, uint64_t creation_time, std::optional<Profile> profile) {
+                flow_tracker_.on_process_resolved(pid, creation_time, profile);
+            })) {
+        return EngineStartResult{
+            false, ERROR_NOT_ENOUGH_MEMORY, "Uygulama dogrulama is parcacigi baslatilamadi."};
+    }
     process_tracker_.prewarm_signatures();
     process_tracker_.scan_and_reap();
 
     // Step 2: Start SOCKET and FLOW listeners BEFORE seeding tables.
     const auto sm_res = socket_monitor_.start();
     if (!sm_res.ok) {
+        process_tracker_.stop_custom_apps();
         return EngineStartResult{false, sm_res.win32_error, sm_res.message};
     }
 
@@ -223,6 +233,7 @@ EngineStartResult WinDivertManager::start() {
     if (nh == INVALID_HANDLE_VALUE) {
         const DWORD err = GetLastError();
         socket_monitor_.stop();
+        process_tracker_.stop_custom_apps();
         return EngineStartResult{
             false,
             err,
@@ -288,6 +299,9 @@ EngineStartResult WinDivertManager::start() {
 }
 
 void WinDivertManager::stop() {
+    // First, because its callback uses flow_tracker_.
+    process_tracker_.stop_custom_apps();
+
     const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
     if (!was_running && network_handle_ == nullptr) {
         socket_monitor_.stop();
@@ -531,6 +545,7 @@ void WinDivertManager::handle_verified_discord_packet(
             }
             if (injected != 0) {
                 count_modified_packet(owner);
+                flow_tracker_.record_modified(flow_key, *flow_prof);
                 tcp_packets_segmented_.fetch_add(1, std::memory_order_relaxed);
                 tcp_segments_injected_.fetch_add(
                     injected, std::memory_order_relaxed);
@@ -777,6 +792,10 @@ std::vector<ProcessIdentity> WinDivertManager::active_discord_processes() const 
 
 std::vector<FlowRecord> WinDivertManager::active_discord_flows() const {
     return flow_tracker_.active_discord_flows();
+}
+
+std::vector<CustomAppStatus> WinDivertManager::custom_app_statuses() const {
+    return process_tracker_.custom_app_statuses();
 }
 
 uint32_t WinDivertManager::reset_discord_connections() {

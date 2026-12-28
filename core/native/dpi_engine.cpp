@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 
 namespace discorddpi {
 
@@ -339,8 +340,21 @@ DpiDecision DpiEngine::process_discord_outbound_packet(
         return decision;
     }
 
+    // A custom application may connect anywhere. Only a ClientHello that names a Discord
+    // or Roblox domain is changed; one whose name is not visible is only counted.
+    const bool sni_allowed = profile != Profile::Custom ||
+        (tls_info.has_sni && sni_in_profile(profile, std::string_view(
+            static_cast<const char*>(payload_ptr) + tls_info.sni_host_offset,
+            tls_info.sni_host_length)));
+    if (!sni_allowed && !tls_info.sni_beyond_segment) {
+        return decision;
+    }
+
     decision.detected_tls_client_hello = true;
     decision.sni_beyond_segment = tls_info.sni_beyond_segment;
+    if (!sni_allowed) {
+        return decision;
+    }
 
     std::vector<uint32_t> split_offsets;
     const uint32_t sni_mid = tls_info.sni_split_offset();

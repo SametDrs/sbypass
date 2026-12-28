@@ -33,6 +33,7 @@ add_library(sdpi_core STATIC
     native/safety_manager.cpp
     native/probe_registry.cpp
     native/target_profiles.cpp
+    native/custom_apps.cpp
 )
 
 target_include_directories(sdpi_core
@@ -56,6 +57,7 @@ target_link_libraries(sdpi_core
         ws2_32
         advapi32
         winhttp
+        bcrypt
 )
 
 add_executable(sbypass-engine

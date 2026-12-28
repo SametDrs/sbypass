@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -10,7 +11,10 @@ enum class Profile : uint8_t {
     Discord = 0,
     Roblox = 1,
     Browser = 2,
+    Custom = 3, // Applications added by the user; see custom_apps.hpp
 };
+
+constexpr std::size_t kProfileCount = 4;
 
 using ProfileSet = uint8_t;
 
@@ -18,7 +22,11 @@ using ProfileSet = uint8_t;
     return static_cast<ProfileSet>(1u << static_cast<uint8_t>(p));
 }
 
+// The profiles with a built-in list of executables. Custom needs entries as well.
 constexpr ProfileSet kAllProfiles = 0b111;
+
+// Name used by --profiles and get_status.
+[[nodiscard]] const char* profile_name(Profile p) noexcept;
 
 [[nodiscard]] std::optional<ProfileSet> parse_profiles(std::string_view csv) noexcept;
 
@@ -33,11 +41,13 @@ constexpr ProfileSet kAllProfiles = 0b111;
     std::wstring_view lower_file_name,
     std::wstring_view subject) noexcept;
 
+// Custom stands for the Discord and Roblox lists. The browser profile has no list.
 [[nodiscard]] bool domain_in_profiles(
     std::string_view wire_name,
     ProfileSet enabled) noexcept;
 
-// Matches a dotted TLS host_name against the domains of one profile.
+// Matches a dotted TLS host_name against the domains of one profile. For Custom these
+// are the Discord and Roblox domains.
 [[nodiscard]] bool sni_in_profile(Profile profile, std::string_view sni) noexcept;
 
 [[nodiscard]] std::string_view sni_for_log(Profile profile, std::string_view sni) noexcept;

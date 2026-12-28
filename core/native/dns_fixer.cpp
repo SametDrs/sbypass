@@ -688,6 +688,14 @@ struct DnsFixer::State {
         return answers;
     }
 
+    void count_profile_fix(const Question& question) noexcept {
+        for (const auto profile : {Profile::Discord, Profile::Roblox}) {
+            if (domain_in_profiles(question.name.view(), profile_bit(profile))) {
+                profile_fixes[static_cast<std::size_t>(profile)].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
     bool enqueue(DnsQueue kind, WorkItem&& item) {
         {
             std::lock_guard lock(queue_mutex);
@@ -730,6 +738,7 @@ struct DnsFixer::State {
                     if (answers && should_resolve(item.deadline) &&
                         send_response(log, scopes, send_packet, item.packet, item.address,
                                       item.udp_offset, item.question, *answers)) {
+                        count_profile_fix(item.question);
                         if (replacing_poison) {
                             poison_replaced.fetch_add(1, std::memory_order_relaxed);
                             action = "poison-replaced";
@@ -781,6 +790,7 @@ struct DnsFixer::State {
     std::atomic<uint64_t> poison_replaced{0};
     std::atomic<uint64_t> poison_dropped{0};
     std::atomic<uint64_t> non_target_queries{0};
+    std::array<std::atomic<uint64_t>, kProfileCount> profile_fixes{};
     Ipv6ScopeCache scopes;
     ResolverHealth resolver_health{kResolverCooldown};
 
@@ -879,6 +889,7 @@ bool DnsFixer::try_handle(const uint8_t* packet, uint32_t packet_len,
         if (state_->active() && send_response(state_->log, state_->scopes, state_->send_packet, original,
                                               address, *offset, question, AnswerSet{})) {
             state_->queries_fixed.fetch_add(1, std::memory_order_relaxed);
+            state_->count_profile_fix(question);
             log_query(state_->log, state_->enabled_profiles, question, address, original,
                       *offset, "answered");
             return true;
@@ -926,6 +937,7 @@ bool DnsFixer::try_handle_response(const uint8_t* packet, uint32_t packet_len,
             if (send_response(state_->log, state_->scopes, state_->send_packet, original,
                               address, *offset, question, AnswerSet{})) {
                 state_->poison_replaced.fetch_add(1, std::memory_order_relaxed);
+                state_->count_profile_fix(question);
                 log_query(state_->log, state_->enabled_profiles, question, address, original,
                           *offset, "poison-replaced");
                 return true;
@@ -952,6 +964,9 @@ void DnsFixer::populate_stats(EngineStatsSnapshot& stats) const noexcept {
     stats.dns_cache_hits = state_->cache_hits.load(std::memory_order_relaxed);
     stats.dns_poison_replaced = state_->poison_replaced.load(std::memory_order_relaxed);
     stats.dns_poison_dropped = state_->poison_dropped.load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < kProfileCount; ++i) {
+        stats.profiles[i].dns_fixes = state_->profile_fixes[i].load(std::memory_order_relaxed);
+    }
 }
 
 } // namespace discorddpi

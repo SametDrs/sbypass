@@ -181,6 +181,17 @@ struct FlowRecord {
     uint32_t tls_hellos_processed{0};
     bool tls_established{false};
     bool closing{false};
+    bool modified{false};
+};
+
+struct ProfileStats {
+    uint32_t processes{0};
+    uint32_t tcp_flows{0};
+    uint32_t udp_flows{0};
+    uint64_t modified_connections{0}; // TCP connections with a split ClientHello, since start
+    // Answers given for the profile's domains, for whichever process asked. Queries come
+    // from the shared Windows resolver, so Browser and Custom have none of their own.
+    uint64_t dns_fixes{0};
 };
 
 struct EngineStatsSnapshot {
@@ -240,6 +251,8 @@ struct EngineStatsSnapshot {
     uint64_t pending_hit_non_discord{0};
     uint64_t pending_timeout_passthrough{0};
     uint64_t pending_overflow_passthrough{0};
+
+    std::array<ProfileStats, kProfileCount> profiles{}; // Indexed by Profile
 };
 
 [[nodiscard]] const char* to_string(FlowClassification c) noexcept;
