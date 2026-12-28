@@ -43,7 +43,8 @@ Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil a
 
 - **Süreç Bazlı İzolasyon:** Hedef süreçler exe adı ve Authenticode imzacısıyla doğrulanır. Profil dışı uygulamaların TCP ve QUIC paketleri değiştirilmez; bu, Windows bağlantı tablosundan ayrıca ölçülür (`packets_non_discord_modified`). DNS düzeltme süreç değil alan adı bazlıdır.
 - **Zehirli DNS Koruması:** ISS'nin döndürdüğü engel sayfası adresleri yakalanır ve DNS-over-HTTPS (Cloudflare/Google) ile doğru adreslerle değiştirilir. Tarayıcıda "Güvenli DNS" ayarına gerek kalmaz.
-- **Alan Adı Bazlı DNS Düzeltme:** Yalnızca açık profillerin alan adları düzeltilir; diğer DNS trafiğine dokunulmaz ve kaydı tutulmaz.
+- **Alan Adı Bazlı DNS Düzeltme:** Yalnızca açık profillerin alan adları için giden sorgular DNS-over-HTTPS ile yanıtlanır. Diğer adların DNS yanıtına yalnızca içinde bilinen bir engel sayfası adresi varsa dokunulur: o adın doğru adresi Cloudflare ya da Google'a sorulur. Bu adlar günlüğe yazılmaz.
+- **Engel Adresi Öğrenme (isteğe bağlı, varsayılan kapalı):** Motor `--dns-learning` ile başlatılırsa ISS'nizin engel sayfası adresini öğrenir. Bunun için arada bir hem DNS sunucunuza hem Cloudflare/Google'a sabit birkaç ad sorar (discord.com, www.roblox.com, www.wattpad.com, pastebin.com ve karşılaştırma adları); ziyaret ettiğiniz siteleri kullanmaz ve kaydetmez. Öğrenilen adres bütün sitelerin yanıtlarında aranır. Aile, okul ya da şirket filtresi de ISS engeli gibi göründüğünden, böyle bir filtre kullanıyorsanız açmayın; DNS sunucusu elle ayarlanmışsa öğrenme kendiliğinden devre dışı kalır.
 - **Gizlilik:** Tarayıcı trafiğinde ziyaret edilen sitelerin adları (SNI) günlüğe yazılmaz.
 - **Ses, Görüntü ve Oyun Trafiği:** UDP (RTP/DTLS, Roblox oyun trafiği) doğrudan geçer; gecikme eklenmez.
 - **Bağlantı Testi:** Discord ve Roblox için DNS, TCP ve gerçek TLS+SNI denemesi yapar; çalışan bir strateji bulursa önerir.

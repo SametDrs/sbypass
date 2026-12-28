@@ -15,15 +15,22 @@ struct EngineStatsSnapshot;
 class DnsBlockLearner;
 class EngineLog;
 
+struct DnsFixerOptions {
+    using Lookup = std::function<std::optional<dns_wire::AnswerSet>(
+        std::string_view wire_name, uint16_t type)>;
+
+    // Learns the block address of the provider. Off by default, because a filter that the
+    // user, a school or a company chose on purpose can look just like a blocking provider.
+    // While this is off, no probe is sent and only built-in block addresses are replaced.
+    bool learning{false};
+    Lookup lookup{}; // Replaces DoH in tests.
+};
+
 class DnsFixer {
 public:
     using SendPacket = std::function<bool(const uint8_t*, uint32_t, const void*)>;
 
-    using Lookup = std::function<std::optional<dns_wire::AnswerSet>(
-        std::string_view wire_name, uint16_t type)>;
-
-    // `lookup` replaces DoH in tests.
-    DnsFixer(bool enabled, EngineLog& log, ProfileSet enabled_profiles, Lookup lookup = {});
+    DnsFixer(bool enabled, EngineLog& log, ProfileSet enabled_profiles, DnsFixerOptions options = {});
     ~DnsFixer();
 
     void start(SendPacket send_packet);

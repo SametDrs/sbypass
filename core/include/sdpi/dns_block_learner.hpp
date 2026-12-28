@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sdpi/dns_poison.hpp"
+#include "sdpi/target_profiles.hpp"
 
 #include <array>
 #include <atomic>
@@ -48,6 +49,11 @@ struct ProbeName {
 // The complete, fixed set of names that is ever asked for.
 [[nodiscard]] std::span<const ProbeName> block_probe_names() noexcept;
 
+// The names of one round in random order. The last one is a spare: ask for it only if the
+// others leave the result open. A name that belongs only to a profile that is off is the
+// first choice for it, so that the DNS server does not see it without need.
+[[nodiscard]] std::vector<ProbeName> plan_round(ProfileSet enabled_profiles, uint32_t seed);
+
 enum class ReplyKind : uint8_t { None, Failed, NxDomain, Empty, Addresses };
 
 struct ProbeReply {
@@ -79,9 +85,10 @@ enum class LearnResult : uint8_t {
     CaptivePortal, // The resolver redirects names that are not blocked, too.
     NoReply,
     NoNetwork,
+    ManualDns, // The DNS servers were chosen on purpose; their filtering is respected.
     DohUnavailable,
     NetworkChanged,
-    Rejected, // DoH returned the address for a real site, so it is not a block page.
+    Rejected, // DoH returned the address for a probe name, so it is not a block page.
     Aborted,
 };
 
@@ -94,6 +101,8 @@ struct RoundDecision {
     LearnResult result{LearnResult::None};
     // Indexed by AddressFamily. Only set if `result` is Candidate.
     std::array<std::optional<BlockAddress>, 2> addresses{};
+    // Everything that DoH returned for the probe names.
+    std::vector<BlockAddress> real{};
 };
 
 [[nodiscard]] RoundDecision evaluate_round(std::span<const ProbeSample> samples);
@@ -137,11 +146,12 @@ public:
 
     // Called for every DNS reply. Does not lock unless something was learned.
     [[nodiscard]] std::optional<BlockAddress> learned(AddressFamily family, TimePoint now) const;
-    // Whether a reply with the learned address `held` may be replaced by `real`, the answer
-    // that DoH gave for the same name. If DoH returned `held` too, it is no block page: the
-    // entry is dropped. False as well if the entry was dropped in the meantime.
-    [[nodiscard]] bool may_replace(
-        const BlockAddress& held, std::span<const BlockAddress> real, TimePoint now);
+    // Whether a reply for `wire_name` with the learned address `held` may be replaced by
+    // `real`, the answer that DoH gave for that name. Not if DoH returned `held` too. Anyone
+    // can point a name of their own at a block page, so this drops the entry only if it
+    // happens for a probe name. False as well if the entry was dropped in the meantime.
+    [[nodiscard]] bool may_replace(std::string_view wire_name, const BlockAddress& held,
+                                   std::span<const BlockAddress> real, TimePoint now);
 
     [[nodiscard]] Status status(TimePoint now) const;
 
@@ -157,6 +167,7 @@ private:
         std::optional<Timed> rejected; // Not learned again until `time`.
     };
 
+    void reject(Slot& slot, TimePoint now);
     void reset(LearnResult result, TimePoint now);
     void schedule(TimePoint at);
     void schedule_retry(TimePoint now);

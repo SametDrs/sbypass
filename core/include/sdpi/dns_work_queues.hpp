@@ -40,9 +40,10 @@ public:
         return item;
     }
 
-    // `items` must be empty.
-    void take_poison(std::deque<Item>& items) noexcept {
-        poison_.swap(items);
+    std::size_t discard_poison() noexcept {
+        const auto count = poison_.size();
+        poison_.clear();
+        return count;
     }
 
 private:
