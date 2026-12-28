@@ -41,6 +41,8 @@ target_include_directories(sdpi_core
         "${WINDIVERT_INCLUDE_DIR}"
 )
 
+target_compile_definitions(sdpi_core PUBLIC SDPI_VERSION="${PROJECT_VERSION}")
+
 if(MSVC)
     target_compile_options(sdpi_core PUBLIC /W4 /EHsc /utf-8 /permissive-)
 endif()

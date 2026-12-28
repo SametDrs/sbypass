@@ -43,6 +43,7 @@ $keyNames = 'TAURI_SIGNING_PRIVATE_KEY', 'TAURI_SIGNING_PRIVATE_KEY_PASSWORD'
 # The first group of each pattern is the version of sbypass itself.
 $versionFields = @(
     @{ Path = Join-Path $tauri 'tauri.conf.json'; Pattern = '(?m)^  "version": "([^"]+)"' }
+    @{ Path = Join-Path $root 'core\CMakeLists.txt'; Pattern = 'project\(sbypassCore VERSION (\d+\.\d+\.\d+)' }
     @{ Path = Join-Path $tauri 'Cargo.toml'; Pattern = '\[package\]\s+name = "sbypass"\s+version = "([^"]+)"' }
     @{ Path = Join-Path $tauri 'Cargo.lock'; Pattern = 'name = "sbypass"\r?\nversion = "([^"]+)"' }
     @{ Path = Join-Path $tauri 'app.manifest'; Pattern = 'name="sbypass\.Desktop" version="(\d+\.\d+\.\d+)\.0"' }

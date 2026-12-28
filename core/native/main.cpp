@@ -77,7 +77,7 @@ bool parse_uint32_bounded(
 
 void print_usage() {
     std::cout
-        << "sbypass Native Engine v0.1.0 (Surec Bazli Trafik Motoru)\n"
+        << "sbypass Native Engine v" SDPI_VERSION " (Surec Bazli Trafik Motoru)\n"
         << "Kullanim:\n"
         << "  sbypass-engine.exe --check-processes\n"
         << "      Yonetici izni gerektirmeden Discord sureclerini ve imzalarini tarar.\n\n"
@@ -463,7 +463,7 @@ int wmain(int argc, wchar_t* wide_argv[]) {
             std::move(icfg),
             [&]() -> discorddpi::IpcStatusPayload {
                 discorddpi::IpcStatusPayload p{};
-                p.engine_version = "0.1.0";
+                p.engine_version = SDPI_VERSION;
                 p.running = engine.is_running();
                 p.mode = mode_label;
                 p.enable_ipv6 = enable_ipv6;
