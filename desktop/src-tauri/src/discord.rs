@@ -105,8 +105,9 @@ pub fn run_as_desktop_user(exe: &Path, root: &Path, arguments: Option<&OsStr>) -
     let mut start: STARTUPINFOW = unsafe { zeroed() };
     start.cb = size_of::<STARTUPINFOW>() as u32;
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    // DETACHED_PROCESS is not a documented flag of this call; newer Windows builds refuse it with error 87.
     if unsafe { CreateProcessWithTokenW(primary.as_raw_handle(),0,wide(exe.as_os_str()).as_ptr(),wide(&args).as_mut_ptr(),
-        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,null(),wide(root.as_os_str()).as_ptr(),&start,&mut info) } == 0 {
+        CREATE_NEW_PROCESS_GROUP,null(),wide(root.as_os_str()).as_ptr(),&start,&mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
     drop(owned(info.hThread)?);
