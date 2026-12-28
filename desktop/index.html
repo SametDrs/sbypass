@@ -23,6 +23,7 @@
   <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
   <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9H3z"/></symbol>
+  <symbol id="i-report" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h4"/></symbol>
   </defs></svg>
   <header class="titlebar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region><svg class="icon" aria-hidden="true"><use href="#i-brand"></use></svg><span data-tauri-drag-region>sbypass</span></div>
@@ -84,7 +85,9 @@
         <fieldset><legend>Koruma durunca Discord</legend><select id="stop-policy" aria-label="Koruma durunca Discord">
           <option value="reset_connections">Bağlantılarını sıfırla</option><option value="keep">Dokunma</option><option value="close_discord">Kapat</option></select></fieldset>
         <button id="logs" type="button"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg> Log klasörü</button>
+        <button id="report" type="button"><svg class="icon" aria-hidden="true"><use href="#i-report"></use></svg> <span id="report-label">Hata raporu oluştur</span></button>
         <button id="update-check" type="button"><svg class="icon" aria-hidden="true"><use href="#i-repair"></use></svg> <span id="update-check-label">Güncellemeleri denetle</span></button>
+        <div id="report-result" hidden><span id="report-text" role="status"></span><button id="report-open" type="button">Klasörü aç</button></div>
       </div>
       <div class="panel-actions"><button id="reset" type="button">Varsayılana dön</button><button id="save" type="submit">Kaydet <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button></div>
     </form>

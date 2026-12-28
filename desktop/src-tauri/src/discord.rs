@@ -82,21 +82,26 @@ pub fn detect(settings: &Value) -> Result<Vec<Value>,String> {
 
 fn wide(value: &OsStr) -> Vec<u16> { value.encode_wide().chain(Some(0)).collect() }
 
-// Discord's per-user updater must run as the interactive desktop user.
-fn launch_as_desktop_user(exe: &Path, root: &Path, variant: Option<&str>) -> io::Result<()> {
+/// Token of the user who is signed in to the Desktop. The app may run elevated through another account.
+pub fn desktop_token(access: u32) -> io::Result<OwnedHandle> {
     let mut shell_pid = 0;
     unsafe { GetWindowThreadProcessId(GetShellWindow(),&mut shell_pid); }
     let shell = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,0,shell_pid) })?;
     let mut token = null_mut();
-    if unsafe { OpenProcessToken(shell.as_raw_handle(),TOKEN_DUPLICATE | TOKEN_QUERY,&mut token) } == 0 { return Err(io::Error::last_os_error()); }
-    let token = owned(token)?;
+    if unsafe { OpenProcessToken(shell.as_raw_handle(),access,&mut token) } == 0 { return Err(io::Error::last_os_error()); }
+    owned(token)
+}
+
+// Discord's per-user updater must run as the interactive desktop user.
+pub fn run_as_desktop_user(exe: &Path, root: &Path, arguments: Option<&OsStr>) -> io::Result<()> {
+    let token = desktop_token(TOKEN_DUPLICATE | TOKEN_QUERY)?;
     let mut primary = null_mut();
     if unsafe { DuplicateTokenEx(token.as_raw_handle(),TOKEN_ALL_ACCESS,null(),SecurityImpersonation,TokenPrimary,&mut primary) } == 0 { return Err(io::Error::last_os_error()); }
     let primary = owned(primary)?;
     let mut args = OsString::from("\"");
     args.push(exe);
     args.push("\"");
-    if let Some(name) = variant { args.push(" --processStart "); args.push(name); }
+    if let Some(arguments) = arguments { args.push(" "); args.push(arguments); }
     let mut start: STARTUPINFOW = unsafe { zeroed() };
     start.cb = size_of::<STARTUPINFOW>() as u32;
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
@@ -115,9 +120,9 @@ pub fn launch() -> Result<(),String> {
         let root = Path::new(&local).join(variant);
         let name = format!("{variant}.exe");
         let updater = root.join("Update.exe");
-        let (exe,arg) = if updater.is_file() { (updater,Some(name.as_str())) } else { (root.join(&name),None) };
+        let (exe,arg) = if updater.is_file() { (updater,Some(OsString::from(format!("--processStart {name}")))) } else { (root.join(&name),None) };
         if exe.is_file() {
-            let Err(first) = launch_as_desktop_user(&exe,&root,arg) else { return Ok(()); };
+            let Err(first) = run_as_desktop_user(&exe,&root,arg.as_deref()) else { return Ok(()); };
             // Fallback: let the desktop shell open Discord's Start menu shortcut unelevated.
             if let Some(appdata) = env::var_os("APPDATA") {
                 let shortcut = Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\Discord Inc").join(format!("{variant}.lnk"));

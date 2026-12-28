@@ -59,6 +59,7 @@ const outcomeText: Record<Outcome, [string, string, string]> = {
 };
 let latest: Snapshot | undefined;
 let testing = false;
+let reporting = false;
 let testResult: TestResult | undefined;
 /** State the shown test result belongs to; the result is hidden once it changes. */
 let testKey = "";
@@ -123,6 +124,8 @@ function controls() {
   disable("test-run", testing || !latest);
   disable("test-apply", pending || installing);
   for (const id of ["repair", "settings-open", "reset", "logs"]) disable(id, pending || !latest);
+  disable("report", reporting || !latest);
+  setText("report-label", reporting ? "Rapor hazırlanıyor…" : "Hata raporu oluştur");
   disable("update-install", stage !== "idle");
   disable("update-check", stage !== "idle");
   setText("update-check-label", stage === "checking" ? "Denetleniyor…" : "Güncellemeleri denetle");
@@ -301,6 +304,7 @@ function openSettings() {
     const raw = (formBase[group] as Record<string, unknown>)[key];
     element<HTMLInputElement>(`pref-${key}`).checked = group === "quic_strategy" ? raw === "drop_discord_quic_443" : raw === true;
   }
+  element("report-result").hidden = true;
   splits.forEach(input => { input.checked = input.value === formBase?.tcp_strategy.split_mode; });
   fakes.forEach(input => { input.checked = input.value === formBase?.engine.fake_mode; });
   stopPolicy.value = String(formBase.general.on_stop_discord_action);
@@ -421,6 +425,31 @@ button("test-apply").onclick = () => {
   }, "Bağlantı stratejisi kaydedildi.");
 };
 button("logs").onclick = () => void perform(() => invoke("open_logs_folder"));
+function showReport(text: string, saved: boolean) {
+  const result = element("report-result");
+  result.dataset.tone = saved ? "" : "error";
+  button("report-open").hidden = !saved;
+  result.hidden = false;
+  setText("report-text", text);
+  result.scrollIntoView({block: "nearest"});
+}
+// Not run through `perform`: protection stays controllable while the report is written.
+button("report").onclick = async () => {
+  if (reporting) return;
+  reporting = true;
+  element("report-result").hidden = true;
+  controls();
+  try {
+    const {file, partial} = await invoke<{file: string; partial: boolean}>("create_report");
+    showReport(`Masaüstüne kaydedildi: ${file}. ${partial ? "Bazı bölümler eklenemedi; nedeni OKU.txt dosyasında." : "Hiçbir yere gönderilmedi."}`, true);
+  } catch (e) {
+    showReport(String(e), false);
+  } finally {
+    reporting = false;
+    controls();
+  }
+};
+button("report-open").onclick = () => void invoke("open_report_folder").catch(e => showReport(String(e), false));
 // Not run through `perform`: protection stays controllable while an update is checked or downloaded.
 button("update-check").onclick = async () => {
   button("update-check").disabled = true;

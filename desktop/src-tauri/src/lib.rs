@@ -7,11 +7,14 @@ mod fallback;
 mod ipc;
 mod ping;
 mod probe;
+mod redact;
+mod report;
 mod restart;
 mod sdpi_check;
 mod settings;
 mod tray;
 mod update;
+mod zip;
 
 use engine::{Engine, Exit, Failure};
 use restart::{Next, Restart};
@@ -76,6 +79,11 @@ struct Shared {
     /// A connection test requested by the user is waiting or running.
     testing: AtomicBool,
     test_cancelled: AtomicBool,
+    /// The last connection test the user asked for, for the error report.
+    last_test: std::sync::Mutex<Value>,
+    /// An error report is being written.
+    reporting: AtomicBool,
+    last_report: std::sync::Mutex<Option<PathBuf>>,
     latest: RwLock<Value>,
     loaded: AtomicBool,
     hide_notified: AtomicBool,
@@ -579,7 +587,21 @@ async fn reset_settings(app: AppHandle) -> Action { save_settings(app,settings::
 
 /// Tests the connection of the enabled profiles. Changes no settings.
 #[tauri::command]
-async fn test_connection(app: AppHandle) -> Result<Value,String> { conntest::run(&app).await }
+async fn test_connection(app: AppHandle) -> Result<Value,String> {
+    let result = conntest::run(&app).await;
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let state = app.state::<Shared>();
+    let mut last = state.last_test.lock().unwrap_or_else(|e|e.into_inner());
+    match &result {
+        Ok(value) => {
+            *last = json!({"result":value});
+            last["result"]["time"] = json!(time);
+        }
+        Err(message) => last["error"] = json!({"time":time,"message":message}),
+    }
+    drop(last);
+    result
+}
 #[tauri::command]
 fn cancel_test(app: AppHandle) { app.state::<Shared>().test_cancelled.store(true,Ordering::Release); }
 
@@ -605,6 +627,11 @@ async fn open_logs_folder(app: AppHandle) -> Action {
     let logs = app.state::<Shared>().runtime.lock().await.files.logs.clone();
     app.opener().open_path(logs.to_string_lossy(),None::<&str>).map_err(|e|e.to_string())
 }
+/// Writes a redacted error report to the Desktop.
+#[tauri::command]
+async fn create_report(app: AppHandle) -> Result<Value,String> { report::create(&app).await }
+#[tauri::command]
+async fn open_report_folder(app: AppHandle) -> Action { report::reveal(&app).await }
 #[tauri::command]
 fn open_github(app: AppHandle) -> Action {
     app.opener().open_url("https://github.com/SametDrs/sbypass",None::<&str>).map_err(|e|e.to_string())
@@ -649,6 +676,7 @@ pub fn run() {
                 monitor:fallback::Monitor::default(),strategy:None,unsettled:false,names_missing:false,restart:Restart::default(),updates };
             app.manage(Shared {latest:RwLock::new(runtime.snapshot()),runtime:Mutex::new(runtime),ops:Mutex::new(()),
                 wanted:0.into(),testing:false.into(),test_cancelled:false.into(),
+                last_test:Default::default(),reporting:false.into(),last_report:Default::default(),
                 loaded:false.into(),hide_notified:false.into(),quitting:false.into(),finished:false.into()});
             tray::install(app.handle())?;
             let app = app.handle().clone();
@@ -686,7 +714,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![get_state,ui_ready,start_engine,stop_engine,toggle,save_settings,
-            reset_settings,test_connection,cancel_test,launch_discord,repair_discord,open_logs_folder,open_github,
+            reset_settings,test_connection,cancel_test,launch_discord,repair_discord,open_logs_folder,create_report,open_report_folder,open_github,
             check_update,install_update,quit_app])
         .build(tauri::generate_context!());
     match application {
