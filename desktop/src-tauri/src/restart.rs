@@ -16,6 +16,11 @@ pub enum Next {
     Refused,
 }
 
+impl Next {
+    /// Every crash of a working engine and every final failure is worth a toast; a retry that did not succeed is not.
+    pub fn notifies(&self, was_running: bool) -> bool { was_running || !matches!(self,Self::Retry {..}) }
+}
+
 /// Automatic restart policy for engines lost without a user request. Pure state, no I/O.
 #[derive(Default)]
 pub struct Restart { attempts: usize, healthy: u32, due: Option<Instant> }
@@ -43,6 +48,9 @@ impl Restart {
         self.healthy = 0;
         self.due.take().is_some()
     }
+
+    /// Forgets everything, including the used attempts. For starts the user asked for.
+    pub fn reset(&mut self) { *self = Self::default(); }
 
     pub fn pending(&self) -> bool { self.due.is_some() }
 
@@ -96,6 +104,27 @@ mod tests {
         assert!(!restart.cancel());
         assert!(!restart.take_due(now + Duration::from_secs(3600)));
         assert_eq!(restart.lost(true,now), Next::Retry { attempt: 2, delay: DELAYS[1] });
+    }
+
+    #[test]
+    fn reset_restores_the_full_budget_and_drops_a_pending_restart() {
+        let (mut restart, now) = (Restart::default(), Instant::now());
+        for _ in DELAYS { lose_and_restart(&mut restart,now); }
+        assert_eq!(restart.lost(true,now), Next::Exhausted);
+        restart.reset();
+        assert_eq!(restart.lost(true,now), Next::Retry { attempt: 1, delay: DELAYS[0] });
+        restart.reset();
+        assert!(!restart.pending());
+    }
+
+    #[test]
+    fn each_crash_notifies_but_failed_retries_stay_quiet() {
+        for attempt in 1..=DELAYS.len() {
+            let retry = Next::Retry { attempt, delay: DELAYS[attempt - 1] };
+            assert!(retry.notifies(true));
+            assert!(!retry.notifies(false));
+        }
+        for last in [Next::Exhausted, Next::Refused] { assert!(last.notifies(true) && last.notifies(false)); }
     }
 
     #[test]

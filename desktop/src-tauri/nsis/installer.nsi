@@ -518,6 +518,15 @@ Function .onInstSuccess
   ${EndIf}
 FunctionEnd
 
+; sbypass: an update has already closed the app, so bring it back when the installation fails.
+; `--update-failed` lets it turn protection back on although the version did not change.
+Function .onInstFailed
+  ${If} $UpdateMode = 1
+  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --update-failed'
+  ${EndIf}
+FunctionEnd
+
 Function un.onInit
   !insertmacro SetContext
 

@@ -31,6 +31,11 @@
   </header>
   <aside id="banner" role="alert" hidden><span id="message"></span><button id="dismiss" aria-label="Bildirimi kapat"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button></aside>
   <div id="dashboard">
+    <section id="update" aria-labelledby="update-title" hidden>
+      <div class="update-text"><strong id="update-title" role="status"></strong><span id="update-detail"></span>
+        <progress id="update-progress" max="100" value="0" aria-labelledby="update-title" hidden></progress></div>
+      <button id="update-install" type="button">Güncelle</button>
+    </section>
     <main>
       <section class="hero" aria-labelledby="state-title">
         <button id="power" class="dial" aria-label="Korumayı başlat" disabled><span class="rim"></span><span class="face"><svg class="icon" aria-hidden="true"><use href="#i-power"></use></svg></span></button>
@@ -47,7 +52,7 @@
       </section>
       <p class="isolation"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg>Yalnızca seçili hedeflerin trafiği işlenir.</p>
     </main>
-    <footer><button id="settings-open"><svg class="icon" aria-hidden="true"><use href="#i-gear"></use></svg> Ayarlar</button><div><button id="github" title="GitHub profilini aç" aria-label="GitHub profilini aç"><svg class="icon" aria-hidden="true"><use href="#i-code"></use></svg></button><span class="version">v0.1.0</span></div></footer>
+    <footer><button id="settings-open"><svg class="icon" aria-hidden="true"><use href="#i-gear"></use></svg> Ayarlar</button><div><button id="github" title="GitHub profilini aç" aria-label="GitHub profilini aç"><svg class="icon" aria-hidden="true"><use href="#i-code"></use></svg></button><span class="version" id="app-version"></span></div></footer>
   </div>
   <section id="settings-panel" aria-labelledby="settings-title" inert>
     <header class="panel-header"><button id="back" aria-label="Ana ekrana dön"><svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg></button><h1 id="settings-title">Ayarlar</h1></header>
@@ -72,6 +77,7 @@
         <fieldset><legend>Durdurunca Discord</legend><select id="stop-policy" aria-label="Durdurunca Discord">
           <option value="reset_connections">Bağlantıları sıfırla</option><option value="keep">Dokunma</option><option value="close_discord">Kapat</option></select></fieldset>
         <button id="logs" type="button"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg> Log klasörü</button>
+        <button id="update-check" type="button"><svg class="icon" aria-hidden="true"><use href="#i-repair"></use></svg> <span id="update-check-label">Güncellemeleri denetle</span></button>
       </div>
       <div class="panel-actions"><button id="reset" type="button">Varsayılana dön</button><button id="save" type="submit">Kaydet <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button></div>
     </form>

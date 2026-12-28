@@ -60,5 +60,14 @@
     ],
     "publisher": "SametDrs",
     "shortDescription": "Discord DPI bypass"
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk0MTlDMDEwMDFFNEM3RUEKUldUcXgrUUJFTUFabEF2WDN5WTZhUVBkK2l6STJYR2tOYUNKUGlkSC9WbmpWL0tid0hXOW1XYk8K",
+      "endpoints": [
+        "https://github.com/SametDrs/sbypass/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
   }
 }

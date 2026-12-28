@@ -38,8 +38,9 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn update(app: &AppHandle, phase: Phase) {
+pub fn update(app: &AppHandle, phase: Phase, restart_pending: bool) {
     let (label,action) = match phase {
+        Phase::Error if restart_pending => ("Yeniden başlatılacak","Yeniden başlatmayı iptal et"),
         Phase::Stopped => ("Kapalı","Başlat"), Phase::Starting => ("Bağlanıyor…","Başlatılıyor…"),
         Phase::Running => ("Koruma aktif","Durdur"), Phase::Stopping => ("Durduruluyor…","Durduruluyor…"),
         Phase::Error => ("Hata","Tekrar dene"),

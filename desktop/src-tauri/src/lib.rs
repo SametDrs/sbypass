@@ -8,6 +8,7 @@ mod restart;
 mod sdpi_check;
 mod settings;
 mod tray;
+mod update;
 
 use engine::{Engine, Exit, Failure};
 use restart::{Next, Restart};
@@ -66,12 +67,13 @@ struct Runtime {
     strategy: Option<(&'static str,bool)>,
     /// Automatic restarts after an unexpected engine exit. A restart is only pending while `child` is `None`.
     restart: Restart,
+    updates: update::Updates,
 }
 
 struct Shared {
     /// Short-lived state lock. Never held across IPC, ping or blocking work.
     runtime: Mutex<Runtime>,
-    /// Serializes user operations (start, stop, save, quit), fallback switches and automatic restarts.
+    /// Serializes user operations (start, stop, save, quit), fallback switches, automatic restarts and installing an update.
     ops: Mutex<()>,
     latest: RwLock<Value>,
     loaded: AtomicBool,
@@ -105,7 +107,8 @@ impl Runtime {
                 "active_discord_flows","active_discord_tcp_flows","active_discord_udp_flows","active_discord_ipv4_flows",
                 "active_discord_ipv6_flows","active_non_discord_flows","socket_events_total","flow_events_total",
                 "packets_seen_total","packets_discord_seen","packets_non_discord_passthrough","packets_unknown_passthrough",
-                "packets_invalid_passthrough","packets_modified","packets_non_discord_modified","tls_client_hellos_detected",
+                "packets_invalid_passthrough","packets_modified","packets_non_discord_modified","packets_modified_owner_unknown",
+                "tls_client_hellos_detected",
                 "tcp_packets_segmented","tcp_segments_injected","quic_packets_dropped_discord","bytes_discord_out",
                 "bytes_discord_in","pending_enqueued","pending_hit_discord","pending_hit_non_discord","pending_timeout_passthrough",
                 "pending_overflow_passthrough","dns_queries_seen","dns_queries_fixed","dns_doh_failures","dns_cache_hits",
@@ -120,6 +123,9 @@ impl Runtime {
         value["ui_warning"] = json!(self.warning);
         value["ping_ms"] = json!(self.ping);
         value["settings"] = self.prefs.clone();
+        value["restart_pending"] = json!(self.restart.pending());
+        value["update"] = self.updates.view();
+        value["app_version"] = json!(env!("CARGO_PKG_VERSION"));
         value["revision"] = json!(self.revision);
         value["timestamp_epoch"] = json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64());
         value
@@ -140,31 +146,34 @@ impl Runtime {
         };
         self.files.log(if phase == Phase::Error {"ERROR"} else {"INFO"},message,&self.prefs);
         self.publish(app);
-        tray::update(app,phase);
+        tray::update(app,phase,self.restart.pending());
     }
 
     fn bump(&mut self) { self.generation = self.generation.wrapping_add(1); }
 
     /// Enters the error phase after losing an engine without a user request and schedules the automatic
-    /// restart when one is allowed. Returns the toast to show: only the first loss and giving up notify.
-    fn engine_lost(&mut self, app: &AppHandle, failure: &Failure) -> Option<&'static str> {
+    /// restart when one is allowed. `was_running` tells a crash from a restart attempt that did not succeed.
+    /// Returns the toast to show.
+    fn engine_lost(&mut self, app: &AppHandle, failure: &Failure, was_running: bool) -> Option<&'static str> {
         let quitting = app.state::<Shared>().quitting.load(Ordering::Acquire);
         let message = failure.to_string();
         let reason = message.trim_end().trim_end_matches('.');
-        let (error, toast) = match self.restart.lost(!quitting && !failure.mutex_held(),Instant::now()) {
+        let next = self.restart.lost(!quitting && !failure.mutex_held(),Instant::now());
+        let notify = !quitting && next.notifies(was_running);
+        let (error, toast) = match next {
             Next::Retry { attempt, delay } => (
                 format!("{reason}. {} saniye içinde yeniden başlatılacak (deneme {attempt}/{}).",delay.as_secs(),restart::DELAYS.len()),
-                (attempt == 1).then_some("Motor beklenmedik şekilde kapandı. Yeniden başlatılıyor."),
+                "Motor beklenmedik şekilde kapandı. Yeniden başlatılıyor.",
             ),
             Next::Exhausted => (
                 format!("{reason}. Otomatik yeniden başlatma denemeleri tükendi."),
-                Some("Motor çalışır durumda tutulamadı. Koruma kapalı."),
+                "Motor çalışır durumda tutulamadı. Koruma kapalı.",
             ),
-            Next::Refused => (message, (!quitting).then_some("Başka bir motor çalıştığı için koruma kapandı.")),
+            Next::Refused => (message, "Başka bir motor çalıştığı için koruma kapandı."),
         };
         self.error = error;
         self.transition(app,Phase::Error);
-        toast
+        notify.then_some(toast)
     }
 
     /// Persisted settings plus the runtime-only fallback strategy.
@@ -183,15 +192,21 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T,String> + S
 }
 
 /// Shows a toast without blocking the async runtime. Must not be called with the runtime lock held.
-async fn toast(app: &AppHandle, message: &'static str) {
-    if let Err(e) = blocking(move || tray::notify(message).map_err(|e| e.to_string())).await {
+async fn toast(app: &AppHandle, message: impl Into<String>) {
+    let message = message.into();
+    if let Err(e) = blocking(move || tray::notify(&message).map_err(|e| e.to_string())).await {
         let mut rt = app.state::<Shared>().inner().runtime.lock().await;
         let prefs = rt.prefs.clone();
         rt.files.log("WARNING",&format!("Bildirim gösterilemedi: {e}"),&prefs);
     }
 }
 
-/// Caller must hold `Shared::ops`. Cancels a pending automatic restart.
+/// Completes once the user asked to quit.
+async fn quit_requested(state: &Shared) {
+    while !state.quitting.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; }
+}
+
+/// Caller must hold `Shared::ops`. Cancels a pending automatic restart. Gives up when the user quits meanwhile.
 async fn start_op(app: &AppHandle, launch_discord: bool) -> Result<(),Failure> {
     let state = app.state::<Shared>();
     let (resources, log_file, prefs) = {
@@ -210,7 +225,7 @@ async fn start_op(app: &AppHandle, launch_discord: bool) -> Result<(),Failure> {
         let log_file = rt.files.log_file("engine.log").map_err(|e| format!("Motor günlük dosyası kullanılamıyor: {e}"));
         (rt.resources.clone(), log_file, rt.prefs.clone())
     };
-    let result = async {
+    let start = async {
         if sdpi_check::sdpi_engine_running() {
             return Err(Failure::Exited(Exit::SDPI_RUNNING));
         }
@@ -220,35 +235,65 @@ async fn start_op(app: &AppHandle, launch_discord: bool) -> Result<(),Failure> {
         child.ready().await?;
         child.configure(&prefs).await?;
         Ok::<Engine,Failure>(child)
-    }.await;
-    {
+    };
+    // Dropping an unfinished start drops its engine, which kills the process.
+    let result = tokio::select! {
+        biased;
+        () = quit_requested(state.inner()) => None,
+        result = start => Some(result),
+    };
+    let generation = {
         let mut rt = state.runtime.lock().await;
         rt.bump();
         match result {
-            Ok(child) => {
+            Some(Ok(child)) => {
                 rt.child = Some(child);
                 rt.transition(app,Phase::Running);
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 rt.error = e.to_string();
                 rt.transition(app,Phase::Error);
                 return Err(e);
             }
+            None => {
+                rt.transition(app,Phase::Stopped);
+                return Err(Failure::Other("Uygulama kapanıyor.".into()));
+            }
         }
-    }
-    // Answers cached before the engine was ready may be poisoned. Best effort: never fails the start.
+        rt.generation
+    };
+    // Runs without `ops`, so it never delays another operation.
+    tauri::async_runtime::spawn(after_start(app.clone(),generation,prefs,launch_discord));
+    Ok(())
+}
+
+/// Best-effort work once the engine of `generation` runs. Stops early when that engine is gone or the user quits.
+async fn after_start(app: AppHandle, generation: u64, prefs: Value, launch_discord: bool) {
+    let state = app.state::<Shared>();
+    if state.quitting.load(Ordering::Acquire) { return; }
+    // Answers cached before the engine was ready may be poisoned.
     if let Err(e) = blocking(discord::flush_dns).await {
         state.runtime.lock().await.files.log("WARNING",&e,&prefs);
     }
-    if launch_discord && prefs["general"]["launch_discord_on_start"] == true && !state.quitting.load(Ordering::Acquire) {
-        let launched = blocking(move || discord::detect(&prefs).and_then(|list| if list.is_empty() { discord::launch() } else { Ok(()) })).await;
-        if let Err(e) = launched {
-            let mut rt = state.runtime.lock().await;
-            rt.warning = e;
-            rt.publish(app);
-        }
+    if !launch_discord || prefs["general"]["launch_discord_on_start"] != true { return; }
+    if state.quitting.load(Ordering::Acquire) || state.runtime.lock().await.generation != generation { return; }
+    let launched = blocking(move || discord::detect(&prefs).and_then(|list| if list.is_empty() { discord::launch() } else { Ok(()) })).await;
+    if let Err(e) = launched {
+        let mut rt = state.runtime.lock().await;
+        if rt.generation != generation { return; }
+        rt.warning = e;
+        rt.publish(&app);
     }
-    Ok(())
+}
+
+/// Caller must hold `Shared::ops`. Starts the engine without a user request; a failed start enters the automatic
+/// restart policy. Returns the toast to show, after releasing `ops`.
+async fn recover_op(app: &AppHandle) -> Option<&'static str> {
+    // An automatic start is not an app start: never re-run launch_discord_on_start.
+    let failure = start_op(app,false).await.err()?;
+    let state = app.state::<Shared>();
+    if state.quitting.load(Ordering::Acquire) { return None; }
+    state.runtime.lock().await.engine_lost(app,&failure,false)
 }
 
 /// Caller must hold `Shared::ops`. Cancels a pending automatic restart.
@@ -381,9 +426,7 @@ async fn auto_restart(app: &AppHandle) {
         if rt.child.is_some() || rt.phase != Phase::Error || !rt.restart.take_due(Instant::now()) { return; }
         rt.files.log("INFO","Motor otomatik olarak yeniden başlatılıyor.",&rt.prefs);
     }
-    // An automatic restart is not an app start: never re-run launch_discord_on_start.
-    let Err(failure) = start_op(app,false).await else { return; };
-    let message = state.runtime.lock().await.engine_lost(app,&failure);
+    let message = recover_op(app).await;
     drop(ops);
     if let Some(message) = message { toast(app,message).await; }
 }
@@ -427,7 +470,7 @@ async fn poll(app: &AppHandle) {
                 rt.status = json!({});
                 rt.ping = None;
                 rt.strategy = None;
-                lost = rt.engine_lost(app,&Failure::Exited(exit));
+                lost = rt.engine_lost(app,&Failure::Exited(exit),true);
                 None
             }
             Some(Err(e)) => { rt.error = e; rt.publish(app); return; }
@@ -484,6 +527,16 @@ fn ui_ready(app: AppHandle) {
     if !minimized { tray::show(&app); }
 }
 
+/// What the main power control asks for: start, stop, or nothing when the state changed under the user.
+/// `seen` is the phase shown when it was used, and `seen_pending` whether an automatic restart was announced with it.
+fn toggle_target(seen: &Value, seen_pending: bool, phase: Phase, pending: bool, has_engine: bool) -> Option<bool> {
+    // The control offered to cancel the restart. If that restart ran in the meantime, its engine is stopped.
+    if seen_pending { return Some(false); }
+    if *seen == json!(phase) { return Some(!has_engine); }
+    // The engine was lost while the user was stopping it: honor the stop, do not restart.
+    (*seen == json!(Phase::Running) && pending).then_some(false)
+}
+
 async fn lifecycle(app: AppHandle, start: Option<bool>) -> Action {
     let state = app.state::<Shared>();
     let previous = get_state(app.clone());
@@ -491,12 +544,13 @@ async fn lifecycle(app: AppHandle, start: Option<bool>) -> Action {
     let _ops = state.ops.lock().await;
     if state.quitting.load(Ordering::Acquire) { return Ok(()); }
     let start = {
-        let rt = state.runtime.lock().await;
-        if start.is_none() && previous["engine_state"] != json!(rt.phase) {
-            // The engine was lost while the user was stopping it: honor the stop, do not restart.
-            if previous["engine_state"] != json!(Phase::Running) || !rt.restart.pending() { return Ok(()); }
-            false
-        } else { start.unwrap_or(rt.child.is_none()) }
+        let mut rt = state.runtime.lock().await;
+        let start = start.or_else(|| toggle_target(&previous["engine_state"],previous["restart_pending"] == true,
+            rt.phase,rt.restart.pending(),rt.child.is_some()));
+        let Some(start) = start else { return Ok(()); };
+        // A start the user asked for gets the full automatic restart budget again.
+        if start && rt.child.is_none() { rt.restart.reset(); }
+        start
     };
     if start { start_op(&app,true).await.map_err(String::from) } else { stop_op(&app,true).await }
 }
@@ -506,6 +560,22 @@ async fn start_engine(app: AppHandle) -> Action { lifecycle(app,Some(true)).awai
 async fn stop_engine(app: AppHandle) -> Action { lifecycle(app,Some(false)).await }
 #[tauri::command]
 async fn toggle(app: AppHandle) -> Action { lifecycle(app,None).await }
+
+/// Turns protection back on after an update.
+async fn resume(app: &AppHandle) {
+    let state = app.state::<Shared>();
+    let ops = state.ops.lock().await;
+    if state.quitting.load(Ordering::Acquire) { return; }
+    let message = recover_op(app).await;
+    drop(ops);
+    if let Some(message) = message { toast(app,message).await; }
+}
+
+/// True when an update is available.
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<bool,String> { update::check(&app,true).await }
+#[tauri::command]
+async fn install_update(app: AppHandle) { update::install(&app).await }
 
 #[tauri::command]
 async fn save_settings(app: AppHandle, settings: Value) -> Action {
@@ -568,20 +638,27 @@ pub fn run() {
     let application = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app,_,_|tray::show(app)))
         .plugin(tauri_plugin_opener::init())
+        // Used from Rust only: no capability grants its commands to the webview.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let mut files = settings::Files::new()?;
             let (prefs,warning) = files.load();
             let connect = prefs["general"]["auto_connect_on_start"] == true;
             files.log("INFO","sbypass başlatıldı.",&prefs);
+            let update_failed = update::relaunched_after_failure();
+            let resume_protection = update::take_marker(&mut files,&prefs,&app.package_info().version.to_string(),update_failed);
+            let updates = update::Updates::load(&files,update_failed);
             let runtime = Runtime { files,resources:app.path().resource_dir()?,prefs,phase:Phase::Stopped,child:None,
                 status:json!({}),error:String::new(),warning,ping:None,polls:0,revision:0,generation:0,
-                fallback:Fallback::default(),strategy:None,restart:Restart::default() };
+                fallback:Fallback::default(),strategy:None,restart:Restart::default(),updates };
             app.manage(Shared {latest:RwLock::new(runtime.snapshot()),runtime:Mutex::new(runtime),ops:Mutex::new(()),
                 loaded:false.into(),hide_notified:false.into(),quitting:false.into(),finished:false.into()});
             tray::install(app.handle())?;
             let app = app.handle().clone();
+            tauri::async_runtime::spawn(update::watch(app.clone()));
             tauri::async_runtime::spawn(async move {
-                if connect { let _ = start_engine(app.clone()).await; }
+                if resume_protection { resume(&app).await; }
+                else if connect { let _ = start_engine(app.clone()).await; }
                 let mut timer = tokio::time::interval(Duration::from_secs(1));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -607,7 +684,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![get_state,ui_ready,start_engine,stop_engine,toggle,save_settings,
-            reset_settings,launch_discord,repair_discord,open_logs_folder,open_github,quit_app])
+            reset_settings,launch_discord,repair_discord,open_logs_folder,open_github,
+            check_update,install_update,quit_app])
         .build(tauri::generate_context!());
     match application {
         Ok(app) => app.run(|app,event| {
@@ -619,5 +697,31 @@ pub fn run() {
             }
         }),
         Err(e) => eprintln!("sbypass başlatılamadı: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_control_cancels_an_announced_restart() {
+        let error = json!(Phase::Error);
+        assert_eq!(toggle_target(&error,true,Phase::Error,true,false),Some(false));
+        // The restart ran, or was given up, before the click was handled.
+        assert_eq!(toggle_target(&error,true,Phase::Running,false,true),Some(false));
+        assert_eq!(toggle_target(&error,true,Phase::Error,false,false),Some(false));
+        // Without an announced restart the same control retries.
+        assert_eq!(toggle_target(&error,false,Phase::Error,false,false),Some(true));
+    }
+
+    #[test]
+    fn power_control_toggles_the_state_the_user_saw() {
+        let (running, stopped) = (json!(Phase::Running), json!(Phase::Stopped));
+        assert_eq!(toggle_target(&running,false,Phase::Running,false,true),Some(false));
+        assert_eq!(toggle_target(&stopped,false,Phase::Stopped,false,false),Some(true));
+        assert_eq!(toggle_target(&running,false,Phase::Error,true,false),Some(false));
+        assert_eq!(toggle_target(&running,false,Phase::Stopped,false,false),None);
+        assert_eq!(toggle_target(&stopped,false,Phase::Running,false,true),None);
     }
 }

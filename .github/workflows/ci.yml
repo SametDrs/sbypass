@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Builds and tests only. Signing and publishing are done locally with scripts/release.ps1.
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The app build needs engine/sbypass-engine.exe, so the engine comes first.
+      - name: Build engine
+        run: |
+          cmake -S core -B core/build -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build core/build --config Release
+
+      - name: Test engine
+        run: |
+          $env:PATH = "$PWD\drivers\WinDivert\x64;$env:PATH"
+          ctest --test-dir core/build -C Release --output-on-failure --no-tests=error
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      # The Rust build embeds desktop/dist.
+      - name: Build frontend
+        working-directory: desktop
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+
+      # Test executables carry the app manifest and need administrator rights, which hosted runners have.
+      - name: Test app
+        working-directory: desktop/src-tauri
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable test --locked

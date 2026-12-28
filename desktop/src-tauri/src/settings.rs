@@ -19,7 +19,7 @@ pub fn defaults() -> Value {
         "general": {"start_with_windows":false, "start_minimized":false, "auto_connect_on_start":false,
             "minimize_to_tray":false, "auto_fallback":true, "auto_detect_discord":true,
             "launch_discord_on_start":false, "on_stop_discord_action":"reset_connections",
-            "log_level":"INFO", "auto_health_check":true, "diagnostics_mode":false},
+            "log_level":"INFO", "auto_health_check":true, "diagnostics_mode":false, "auto_update_check":true},
         "process_match":{"install_roots":[r"%LOCALAPPDATA%\Discord",r"%LOCALAPPDATA%\DiscordPTB",r"%LOCALAPPDATA%\DiscordCanary"],
             "required_signer":"Discord Inc.", "verify_signature":true},
         "engine":{"mode":"active", "pending_queue_timeout_ms":75,"pending_queue_max_packets":256,
@@ -109,6 +109,24 @@ mod tests {
         let settings = normalize(&json!({"profiles":{"discord":false, "browsers":false, "unknown":true}}));
         assert_eq!(settings["profiles"], json!({"discord":false, "roblox":true, "browsers":false}));
     }
+
+    #[test]
+    fn settings_without_the_update_option_gain_it_and_keep_everything_else() {
+        let mut old = defaults();
+        old["general"].as_object_mut().unwrap().remove("auto_update_check");
+        old["general"]["start_with_windows"] = json!(true);
+        old["profiles"]["browsers"] = json!(false);
+        old["tcp_strategy"]["split_mode"] = json!("first_byte");
+        let mut migrated = normalize(&old);
+        assert_eq!(migrated["general"].as_object_mut().unwrap().remove("auto_update_check"), Some(json!(true)));
+        assert_eq!(migrated, old);
+    }
+
+    #[test]
+    fn update_option_keeps_only_booleans() {
+        assert_eq!(normalize(&json!({"general":{"auto_update_check":false}}))["general"]["auto_update_check"], false);
+        assert_eq!(normalize(&json!({"general":{"auto_update_check":"no"}}))["general"]["auto_update_check"], true);
+    }
 }
 
 // SYSTEM and Administrators only, protected from the parent's (user-writable) inherited ACEs.
@@ -196,6 +214,31 @@ fn read_limited(path: &Path) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+const INSTALLERS: &str = "update";
+
+/// Removes downloaded installers from the data folder `dir`.
+pub fn clear_installers(dir: &Path) -> io::Result<()> {
+    let folder = dir.join(INSTALLERS);
+    plain(dir)?;
+    plain(&folder)?;
+    match fs::remove_dir_all(folder) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Stores a verified installer where only SYSTEM and Administrators can replace it before it runs elevated.
+pub fn store_installer(dir: &Path, version: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    clear_installers(dir)?;
+    let folder = dir.join(INSTALLERS);
+    secure_dir(&folder)?;
+    let path = folder.join(format!("sbypass-{version}-setup.exe"));
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(path)
+}
+
 pub struct Files { pub dir: PathBuf, pub settings: PathBuf, pub logs: PathBuf, recent: VecDeque<String> }
 
 impl Files {
@@ -244,19 +287,36 @@ impl Files {
         }
     }
 
-    pub fn save(&self, settings: &Value) -> io::Result<()> {
-        self.check(&self.settings)?;
+    pub fn save(&self, settings: &Value) -> io::Result<()> { self.replace(&self.settings,settings) }
+
+    /// Reads a small JSON state file from the data folder.
+    pub fn read_state(&self, name: &str) -> io::Result<Value> {
+        plain(&self.dir)?;
+        Ok(serde_json::from_slice(&read_limited(&self.dir.join(name))?)?)
+    }
+
+    pub fn write_state(&self, name: &str, value: &Value) -> io::Result<()> { self.replace(&self.dir.join(name),value) }
+
+    pub fn remove_state(&self, name: &str) -> io::Result<()> {
+        let path = self.dir.join(name);
+        self.check(&path)?;
+        fs::remove_file(path)
+    }
+
+    /// Atomically replaces the JSON file at `target`.
+    fn replace(&self, target: &Path, value: &Value) -> io::Result<()> {
+        self.check(target)?;
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let tmp = self.settings.with_extension(format!("{}.{}.tmp",std::process::id(),nonce));
+        let tmp = target.with_extension(format!("{}.{}.tmp",std::process::id(),nonce));
         // create_new never follows an existing link at the temporary name.
         let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         let result = (|| {
-            serde_json::to_writer_pretty(&mut file, settings)?;
+            serde_json::to_writer_pretty(&mut file, value)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
             drop(file);
-            plain(&self.settings)?;
-            fs::rename(&tmp, &self.settings)
+            plain(target)?;
+            fs::rename(&tmp, target)
         })();
         if result.is_err() { let _ = fs::remove_file(&tmp); }
         result

@@ -13,6 +13,9 @@ interface Preferences {
 interface Snapshot {
   revision: number;
   engine_state: Phase;
+  restart_pending: boolean;
+  app_version: string;
+  update: { stage: "idle" | "checking" | "downloading" | "installing"; version: string | null; percent: number; error: string };
   ui_error?: string;
   ui_warning?: string;
   last_error?: string;
@@ -35,6 +38,7 @@ const phaseText: Record<Phase, [string, string]> = {
   stopping: ["Durduruluyor…", "Bağlantı güvenle kapatılıyor."],
   error: ["Hata", "Yeniden denemek için güç düğmesine basın."],
 };
+const restartText: [string, string] = ["Yeniden başlatılacak", "Vazgeçmek için güç düğmesine basın."];
 let latest: Snapshot | undefined;
 let formBase: Preferences | undefined;
 let pending = false;
@@ -61,12 +65,32 @@ function notify(message: string, tone = "error") {
 }
 function controls() {
   const phase = latest?.engine_state;
-  button("power").disabled = pending || !phase || phase === "starting" || phase === "stopping";
+  const stage = latest?.update.stage;
+  const installing = stage === "installing";
+  button("power").disabled = pending || installing || !phase || phase === "starting" || phase === "stopping";
   button("launch").disabled = pending || !latest || (latest.stats?.active_discord_processes ?? 0) > 0;
   for (const id of ["repair", "settings-open", "reset", "logs"]) button(id).disabled = pending || !latest;
+  button("update-install").disabled = stage !== "idle";
+  button("update-check").disabled = stage !== "idle";
+  element("update-check-label").textContent = stage === "checking" ? "Denetleniyor…" : "Güncellemeleri denetle";
   const noTarget = !element("profile-options").querySelector("input:checked");
-  button("save").disabled = pending || !latest || noTarget;
+  button("save").disabled = pending || installing || !latest || noTarget;
   element("profile-hint").hidden = !formBase || !noTarget;
+}
+function renderUpdate({stage, version, percent, error}: Snapshot["update"]) {
+  const busy = stage === "downloading" || stage === "installing";
+  element("update").hidden = !version && !error;
+  element("update-title").textContent = stage === "downloading" ? `Sürüm ${version} indiriliyor`
+    : stage === "installing" ? `Sürüm ${version} kuruluyor`
+    : error ? "Güncelleme kurulamadı" : `Sürüm ${version} hazır`;
+  element("update-detail").textContent = stage === "downloading" ? `%${number.format(percent)}`
+    : stage === "installing" ? "sbypass kapanıp yeniden açılacak."
+    : error || "Kurulurken koruma kısa süre kesilir.";
+  element("update").dataset.tone = error && !busy ? "error" : "";
+  element("update-progress").hidden = stage !== "downloading";
+  element<HTMLProgressElement>("update-progress").value = percent;
+  button("update-install").hidden = busy || !version;
+  button("update-install").textContent = error ? "Yeniden dene" : "Güncelle";
 }
 function render(snapshot: Snapshot) {
   if (latest && latest.revision > snapshot.revision) return;
@@ -74,11 +98,12 @@ function render(snapshot: Snapshot) {
   latest = snapshot;
   if (prevWarning !== (snapshot.ui_error || snapshot.last_error || snapshot.ui_warning || snapshot.last_warning)) dismissed = "";
   const phase = snapshot.engine_state;
-  const [title, subtitle] = phaseText[phase];
+  const [title, subtitle] = snapshot.restart_pending ? restartText : phaseText[phase];
   document.body.dataset.state = phase;
   element("state-title").textContent = title;
   element("subtitle").textContent = subtitle;
-  const action = phase === "running" ? "Korumayı durdur" : phase === "error" ? "Yeniden dene" : "Korumayı başlat";
+  const action = snapshot.restart_pending ? "Yeniden başlatmayı iptal et"
+    : phase === "running" ? "Korumayı durdur" : phase === "error" ? "Yeniden dene" : "Korumayı başlat";
   button("power").setAttribute("aria-label", action);
   button("power").title = action;
   button("power").setAttribute("aria-pressed", String(phase === "running"));
@@ -91,6 +116,8 @@ function render(snapshot: Snapshot) {
   const online = (stats?.active_discord_processes ?? 0) > 0;
   element("presence").textContent = online ? "Çalışıyor" : "Çalışmıyor";
   element("presence").classList.toggle("online", online);
+  element("app-version").textContent = `v${snapshot.app_version}`;
+  renderUpdate(snapshot.update);
   banner();
   controls();
 }
@@ -122,6 +149,7 @@ const rows = [
   ["general-options", "general", "minimize_to_tray", "Kapatınca tepsiye küçült"],
   ["general-options", "general", "launch_discord_on_start", "Motor başlayınca Discord'u aç"],
   ["general-options", "general", "auto_fallback", "Otomatik yedek strateji"],
+  ["general-options", "general", "auto_update_check", "Güncellemeleri otomatik denetle"],
   ["network-options", "tcp_strategy", "reverse_order", "Ters sıra"],
   ["network-options", "engine", "ipv6", "IPv6"],
   ["network-options", "engine", "dns_fix", "DNS düzeltme"],
@@ -205,6 +233,24 @@ button("power").onclick = () => void perform(() => invoke("toggle"));
 button("launch").onclick = () => void perform(() => invoke("launch_discord"), "Discord başlatıldı.");
 button("repair").onclick = () => void perform(() => invoke("repair_discord"), "Bağlantı onarıldı.");
 button("logs").onclick = () => void perform(() => invoke("open_logs_folder"));
+// Not run through `perform`: protection stays controllable while an update is checked or downloaded.
+button("update-check").onclick = async () => {
+  button("update-check").disabled = true;
+  try {
+    const found = await invoke<boolean>("check_update");
+    notify(found ? "Yeni sürüm hazır. Ana ekrandan kurabilirsiniz." : "En güncel sürümü kullanıyorsunuz.", "success");
+  } catch (e) {
+    notify(String(e));
+  } finally {
+    controls();
+  }
+};
+button("update-install").onclick = async () => {
+  button("update-install").disabled = true;
+  // A failed update is reported in the update banner through the status event.
+  await invoke("install_update").catch(e => notify(String(e)));
+  controls();
+};
 button("github").onclick = () => void perform(() => invoke("open_github"));
 button("minimize").onclick = () => void getCurrentWindow().minimize().catch(e => notify(String(e)));
 button("close").onclick = () => void getCurrentWindow().close().catch(e => notify(String(e)));

@@ -110,7 +110,7 @@ body:is([data-state="starting"],[data-state="stopping"]) .dial::after {
 .isolation { display: flex; justify-content: center; align-items: center; gap: 6px; margin-top: 15px; color: var(--muted); font-size: 11px; }
 .isolation .icon { width: 12px; height: 12px; }
 footer { display: flex; align-items: center; justify-content: space-between; height: 54px; padding: 0 22px; border-top: 1px solid var(--line); flex: none; }
-footer button, #back, #logs { background: transparent; border-color: transparent; padding: 6px; }
+footer button, #back, #logs, #update-check { background: transparent; border-color: transparent; padding: 6px; }
 footer button { color: #b9c0cd; }
 footer div { gap: 9px; }
 .version { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; letter-spacing: .6px; }
@@ -143,7 +143,7 @@ input:checked + .switch::after { transform: translateX(13px); background: #102a2
 .segment span { display: block; text-align: center; padding: 6px 2px; font-size: 12px; border-radius: 5px; color: var(--muted); cursor: pointer; }
 .segment input:checked + span { color: #e1faee; background: #23392f; }
 select { width: 100%; height: 39px; padding: 0 11px; font-size: 13px; cursor: pointer; }
-#logs { color: #b8c0cf; }
+#logs, #update-check { color: #b8c0cf; }
 .panel-actions { display: flex; justify-content: space-between; gap: 12px; padding: 12px 22px; border-top: 1px solid var(--line); }
 .panel-actions button { height: 36px; padding: 0 14px; }
 #reset { background: transparent; }
@@ -162,3 +162,15 @@ main::-webkit-scrollbar, .settings-scroll::-webkit-scrollbar { display: none; }
   font-size: 12px;
   color: #f2a65a;
 }
+
+#update {
+  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 9px 20px; background: #14251f; border-bottom: 1px solid var(--line); font-size: 12px;
+}
+#update[data-tone="error"] { background: #301a21; }
+.update-text { min-width: 0; flex: 1; display: grid; gap: 2px; }
+.update-text strong { font-size: 13px; font-weight: 600; }
+.update-text span { color: #a3acbd; overflow-wrap: anywhere; }
+#update-progress { width: 100%; height: 4px; margin-top: 4px; accent-color: var(--mint); }
+#update-install { flex: none; height: 32px; padding: 0 14px; background: var(--mint); color: #0a271a; border-color: transparent; }
+#update-install:hover:enabled { background: #67e5ad; }
