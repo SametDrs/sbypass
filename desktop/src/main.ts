@@ -322,7 +322,7 @@ function detailTexts(snapshot: Snapshot, profile: Profile) {
   const counters = snapshot.profiles?.[profile];
   const running = snapshot.engine_state === "running" && counters !== undefined;
   if (profile === "browsers") texts.push("Desteklenen tarayıcılarda bütün siteler dahildir.");
-  if (profile === "custom") texts.push("Bu uygulamaların yalnızca Discord ve Roblox adreslerine giden bağlantıları etkilenir.");
+  if (profile === "custom") texts.push("Bu uygulamalarda bütün siteler dahildir.");
   if (!running) {
     // While a restart is pending the power button would cancel it.
     if (snapshot.restart_pending) texts.push("Koruma birazdan yeniden başlatılacak.");
@@ -626,7 +626,7 @@ function askApproval({app, interpreter, launcher}: Inspection & {app: App}, old:
   if (launcher) notes.push(["warning", "Bu python.exe bir sanal ortama ait ya da yalnızca bir başlatıcı. Bağlantıları asıl python.exe kuruyorsa onu da eklemeniz gerekebilir."]);
   notes.push(["", app.signer === null ? "Dosya her değiştiğinde, örneğin güncellendiğinde, yeniden onayınız istenir."
     : "Bu konumdaki dosya aynı imzalayandan güncelleme alırsa yeniden onay gerekmez."]);
-  notes.push(["", "Yalnızca Discord ve Roblox adreslerine giden bağlantıları etkilenir."]);
+  notes.push(["", "Baypas, bu uygulamanın bütün sitelere bağlantılarına uygulanır."]);
   element("approve-notes").replaceChildren(...notes.map(([tone, text]) => {
     const item = document.createElement("li");
     item.dataset.tone = tone;

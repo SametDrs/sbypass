@@ -36,7 +36,7 @@ Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil a
 | **Discord** | `%LOCALAPPDATA%\Discord*` altındaki, `"Discord Inc."` imzalı Discord süreçleri |
 | **Roblox** | Roblox Player ve Roblox Studio (imzacı doğrulamalı); roblox.com ve rbxcdn alan adları için DNS düzeltme |
 | **Tarayıcılar** | Chrome, Edge, Firefox, Brave, Opera (imzacı doğrulamalı); tarayıcının tüm trafiği için baypas |
-| **Kendi uygulamaların** | Seçip onayladığınız en çok 16 `.exe` (ör. Rojo, Discord botu); yalnızca Discord ve Roblox adreslerine giden bağlantıları etkilenir |
+| **Kendi uygulamaların** | Seçip onayladığınız en çok 16 `.exe` (ör. Rojo, Discord botu); uygulamanın tüm trafiği için baypas |
 
 ---
 
@@ -62,7 +62,7 @@ Arayüzdeki **Hedefler** bölümünden açılıp kapatılır. En az bir profil a
 
 ## 🛠️ Hızlı Başlangıç
 
-1. `sbypass_0.3.0_x64-setup.exe` dosyasını çalıştırın ve yönetici iznini (UAC) onaylayın.
+1. `sbypass_0.3.1_x64-setup.exe` dosyasını çalıştırın ve yönetici iznini (UAC) onaylayın.
 2. **Hedefler** bölümünden istediğiniz profilleri seçin.
 3. Ortadaki güç düğmesine basın. Halka yeşile döndüğünde trafik yönlendiriliyordur.
 
@@ -78,7 +78,7 @@ cmake --build core/build --config Release
 # 2) Masaüstü uygulaması (Tauri 2) ve kurulum dosyası
 cd desktop
 npm install
-npm run tauri build   # -> src-tauri/target/release/bundle/nsis/sbypass_0.3.0_x64-setup.exe
+npm run tauri build   # -> src-tauri/target/release/bundle/nsis/sbypass_0.3.1_x64-setup.exe
 ```
 
 ---

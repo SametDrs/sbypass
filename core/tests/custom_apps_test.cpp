@@ -856,7 +856,7 @@ DpiDecision decide(const Bytes& packet, Profile profile, uint8_t protocol = kTcp
         packet.data(), static_cast<uint32_t>(packet.size()), protocol, 443, profile);
 }
 
-void test_sni_gate() {
+void test_all_sites() {
     for (const auto host : {"discord.com", "Gateway.Discord.gg", "www.roblox.com", "tr.rbxcdn.com"}) {
         const auto decision = decide(hello_packet(host), Profile::Custom);
         CHECK(decision.action == DpiAction::ReplaceWithSegments && decision.segments.size() == 3);
@@ -866,25 +866,24 @@ void test_sni_gate() {
         DpiEngineConfig config{};
         config.tcp.split_mode = mode;
         config.tcp.fake_mode = FakeMode::Ttl;
+        // Every site is treated as it is for the browsers.
         for (const auto host : {"example.com", "notdiscord.com", "discord.com.example.org", ""}) {
             const auto decision = decide(hello_packet(host), Profile::Custom, kTcp, config);
-            CHECK(decision.action == DpiAction::PassthroughUnchanged);
-            CHECK(decision.segments.empty() && decision.fake_packet.empty());
-            CHECK(!decision.detected_tls_client_hello);
+            const auto browser = decide(hello_packet(host), Profile::Browser, kTcp, config);
+            CHECK(decision.action == DpiAction::ReplaceWithSegments);
+            CHECK(decision.detected_tls_client_hello);
+            CHECK(decision.segments == browser.segments && decision.fake_packet == browser.fake_packet);
         }
-        // The other profiles are not limited by the name.
-        CHECK(decide(hello_packet("example.com"), Profile::Browser, kTcp, config).action ==
-              DpiAction::ReplaceWithSegments);
     }
     CHECK(sni_for_log(Profile::Custom, "example.com") == "<hidden>");
 
-    // The name lies in a later segment: unchanged, but reported.
+    // The name lies in a later segment: split as for the browsers, and reported.
     auto cut = hello_packet("discord.com", 1000);
     cut.resize(600);
     cut[2] = 600 >> 8;
     cut[3] = 600 & 0xff;
     const auto missing = decide(cut, Profile::Custom);
-    CHECK(missing.action == DpiAction::PassthroughUnchanged && missing.segments.empty());
+    CHECK(missing.action == decide(cut, Profile::Browser).action);
     CHECK(missing.detected_tls_client_hello && missing.sni_beyond_segment);
 
     // Such a ClientHello can be for any site, so the totals leave this profile out.
@@ -893,8 +892,8 @@ void test_sni_gate() {
         CHECK(profile_counts_tls_hellos(profile));
     }
 
-    CHECK(!profile_drops_quic(Profile::Custom));
-    CHECK(decide(Bytes(60), Profile::Custom, kUdp).action == DpiAction::PassthroughUnchanged);
+    CHECK(profile_drops_quic(Profile::Custom));
+    CHECK(decide(Bytes(60), Profile::Custom, kUdp).action == DpiAction::DropPacket);
     CHECK(decide(Bytes(60), Profile::Discord, kUdp).action == DpiAction::DropPacket);
 }
 
@@ -984,7 +983,7 @@ struct Registrar {
         sbypass_test::register_test("custom_app_short_path", &test_short_path);
         sbypass_test::register_test("custom_app_running_process", &test_running_process);
         sbypass_test::register_test("custom_app_ui_and_stop", &test_ui_and_stop);
-        sbypass_test::register_test("custom_app_sni_gate", &test_sni_gate);
+        sbypass_test::register_test("custom_app_all_sites", &test_all_sites);
         sbypass_test::register_test("custom_app_dns_by_profile", &test_dns_by_profile);
         sbypass_test::register_test("custom_app_status_json", &test_status_json);
     }

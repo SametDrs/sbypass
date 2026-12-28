@@ -313,9 +313,8 @@ bool profile_drops_quic(Profile p) noexcept {
     case Profile::Discord:
     case Profile::Roblox:
     case Profile::Browser:
+    case Profile::Custom: // The application falls back to TCP, where its ClientHello is split.
         return true;
-    case Profile::Custom:
-        return false; // The destination name is not known, so nothing may be dropped.
     }
     return false;
 }
